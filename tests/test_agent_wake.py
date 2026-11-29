@@ -43,6 +43,35 @@ class AgentWakeTests(unittest.TestCase):
             self.assertEqual(self.sample(**{field: value})["reasons"], [reason])
         self.assertEqual(self.sample(turns=((600, "work"), (0, "nudge_blocked"), (1, "nudge_no_work")))["reasons"], [])
 
+    def test_metadata_produces_canonical_snapshot_bytes_at_observation_time(self):
+        inputs = {
+            "at": 100_000,
+            "seq": 17,
+            "turns": [(50, "work")],
+            "live_handoff_age": 3600,
+            "pro_pending": 0,
+            "helpers_active": 0,
+            "claude_unclaimed": 0,
+            "claude_running": False,
+        }
+        read_inputs = Mock(return_value=inputs)
+        self.assertEqual(
+            wake.collect_busy_snapshot(now=100_300, read_inputs=read_inputs),
+            b'{"at":100000,"seq":17,"reasons":["turn"],"busy":true}\n',
+        )
+        read_inputs.assert_called_once_with()
+        self.assertIsNone(wake.collect_busy_snapshot(now=100_301, read_inputs=read_inputs))
+        self.assertIsNone(wake.collect_busy_snapshot(now=99_999, read_inputs=read_inputs))
+        for invalid in (None, inputs | {"seq": True}, inputs | {"message": "private"}, inputs | {"turns": None}):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(wake.collect_busy_snapshot(now=100_000, read_inputs=Mock(return_value=invalid)))
+        self.assertIsNone(wake.collect_busy_snapshot(now=100_000, read_inputs=Mock(side_effect=OSError)))
+        idle = inputs | {"turns": [(0, "nudge_no_work"), (5, "nudge_blocked")]}
+        self.assertEqual(
+            wake.collect_busy_snapshot(now=100_000, read_inputs=lambda: idle),
+            b'{"at":100000,"seq":17,"reasons":[],"busy":false}\n',
+        )
+
     def test_unknown_inputs(self):
         for changes in [
             dict(pro_pending=None),
@@ -77,6 +106,55 @@ class AgentWakeTests(unittest.TestCase):
             with self.subTest(veto=veto):
                 self.assertNotEqual(self.check(read_veto=Mock(return_value=veto)), "would_wake")
         self.assertNotEqual(self.check(read_veto=Mock(side_effect=OSError)), "would_wake")
+
+    def test_bastion_marker_written_after_last_pull_vetoes_ordinary_wake(self):
+        entries = {"disabled": False, "sleep_intended": None, "lock_present": False}
+        read_entries = Mock(side_effect=lambda: entries.copy())
+
+        def read_veto():
+            return wake.inspect_bastion_veto(now=100_400, read_entries=read_entries).flags
+
+        self.assertEqual(self.check(read_veto=read_veto), "would_wake")
+        entries["sleep_intended"] = {"generation": "fixture", "at": 100_399}
+        self.assertEqual(self.check(read_veto=read_veto), "veto_or_unknown")
+        self.assertEqual(read_entries.call_count, 2)
+
+    def test_bastion_veto_requires_all_three_typed_observations(self):
+        clear = {"disabled": False, "sleep_intended": None, "lock_present": False}
+        results = (
+            (clear | {"disabled": True}, (True, False, False)),
+            (clear | {"lock_present": True}, (False, False, True)),
+            ({"disabled": False, "lock_present": False}, (None, None, None)),
+            (clear | {"lock_present": 0}, (None, None, None)),
+            (clear | {"sleep_intended": {"generation": "fixture", "at": 100_401}}, (None, None, None)),
+            (clear | {"sleep_intended": "unparsed marker"}, (None, None, None)),
+        )
+        for entries, flags in results:
+            with self.subTest(entries=entries):
+                observation = wake.inspect_bastion_veto(now=100_400, read_entries=Mock(return_value=entries))
+                self.assertEqual(observation.flags, flags)
+                self.assertFalse(observation.stale_sleep_marker)
+                self.assertEqual(self.check(read_veto=Mock(return_value=observation.flags)), "veto_or_unknown")
+        denied = wake.inspect_bastion_veto(now=100_400, read_entries=Mock(side_effect=PermissionError))
+        self.assertEqual(denied.flags, (None, None, None))
+
+    def test_stale_marker_report_never_clears_the_veto(self):
+        marker = {"generation": "fixture", "at": 56_799}
+        entries = {"disabled": False, "sleep_intended": marker, "lock_present": False}
+        for now, reachable, state, expected in [
+            (99_999, True, self.sample(now=99_999), False),
+            (100_000, True, self.sample(now=99_700), True),
+            (100_000, True, self.sample(now=99_699), False),
+            (100_000, False, self.sample(), False),
+            (100_000, True, None, False),
+        ]:
+            with self.subTest(now=now, reachable=reachable, expected=expected):
+                observation = wake.inspect_bastion_veto(
+                    now=now, read_entries=lambda: entries, pc_reachable=reachable, pc_state=state
+                )
+                self.assertEqual(observation.flags, (False, True, False))
+                self.assertIs(observation.stale_sleep_marker, expected)
+        self.assertEqual(marker, {"generation": "fixture", "at": 56_799})
 
     def test_invalid_inputs_misses_and_caps(self):
         for changes in [
