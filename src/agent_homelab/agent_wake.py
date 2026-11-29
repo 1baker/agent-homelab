@@ -79,13 +79,14 @@ def collect_busy_snapshot(*, now, read_inputs):
     """Serialize a qualified metadata view at its original observation time.
 
     The caller binds the reader and supplies its continuous-clock comparison
-    time. None denotes UNKNOWN and must never be published as idle.
+    time. Reader I/O and decode failures and unencodable states yield None
+    (UNKNOWN), which must never be published as idle.
     """
     if not _nonnegative(now):
         return None
     try:
         inputs = read_inputs()
-    except OSError:
+    except (OSError, ValueError):
         return None
     if type(inputs) is not dict or set(inputs) != BUSY_INPUT_FIELDS:
         return None
@@ -96,7 +97,10 @@ def collect_busy_snapshot(*, now, read_inputs):
     state = busy_state(now=at, **fields)
     if state is None:
         return None
-    return (json.dumps(state, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+    try:
+        return (json.dumps(state, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+    except ValueError:
+        return None
 
 
 def _valid(state):
@@ -118,12 +122,13 @@ def inspect_bastion_veto(*, now, read_entries, pc_reachable=False, pc_state=None
 
     A qualified reader returns disabled/lock_present booleans and the
     sleep_intended marker record or explicit None for confirmed absence.
+    Reader I/O and decode failures yield UNKNOWN.
     """
     if not _nonnegative(now):
         return UNKNOWN_VETO
     try:
         entries = read_entries()
-    except OSError:
+    except (OSError, ValueError):
         return UNKNOWN_VETO
     if type(entries) is not dict or set(entries) != {"disabled", "sleep_intended", "lock_present"}:
         return UNKNOWN_VETO

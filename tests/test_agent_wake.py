@@ -1,3 +1,5 @@
+import json
+import sys
 import threading
 import unittest
 from unittest.mock import Mock
@@ -43,8 +45,8 @@ class AgentWakeTests(unittest.TestCase):
             self.assertEqual(self.sample(**{field: value})["reasons"], [reason])
         self.assertEqual(self.sample(turns=((600, "work"), (0, "nudge_blocked"), (1, "nudge_no_work")))["reasons"], [])
 
-    def test_metadata_produces_canonical_snapshot_bytes_at_observation_time(self):
-        inputs = {
+    def metadata(self, **changes):
+        return {
             "at": 100_000,
             "seq": 17,
             "turns": [(50, "work")],
@@ -53,7 +55,10 @@ class AgentWakeTests(unittest.TestCase):
             "helpers_active": 0,
             "claude_unclaimed": 0,
             "claude_running": False,
-        }
+        } | changes
+
+    def test_metadata_produces_canonical_snapshot_bytes_at_observation_time(self):
+        inputs = self.metadata()
         read_inputs = Mock(return_value=inputs)
         self.assertEqual(
             wake.collect_busy_snapshot(now=100_300, read_inputs=read_inputs),
@@ -71,6 +76,22 @@ class AgentWakeTests(unittest.TestCase):
             wake.collect_busy_snapshot(now=100_000, read_inputs=lambda: idle),
             b'{"at":100000,"seq":17,"reasons":[],"busy":false}\n',
         )
+
+    def test_snapshot_decoder_error_is_unknown(self):
+        def read_inputs():
+            return json.loads("{")
+
+        self.assertIsNone(wake.collect_busy_snapshot(now=100_000, read_inputs=read_inputs))
+
+    def test_snapshot_unencodable_sequence_is_unknown(self):
+        threshold = sys.int_info.str_digits_check_threshold
+        inputs = self.metadata(seq=10**threshold)
+        original = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(threshold)
+            self.assertIsNone(wake.collect_busy_snapshot(now=100_000, read_inputs=lambda: inputs))
+        finally:
+            sys.set_int_max_str_digits(original)
 
     def test_unknown_inputs(self):
         for changes in [
@@ -118,6 +139,16 @@ class AgentWakeTests(unittest.TestCase):
         entries["sleep_intended"] = {"generation": "fixture", "at": 100_399}
         self.assertEqual(self.check(read_veto=read_veto), "veto_or_unknown")
         self.assertEqual(read_entries.call_count, 2)
+
+    def test_bastion_decoder_error_vetoes_ordinary_wake(self):
+        def read_entries():
+            return json.loads("{")
+
+        def read_veto():
+            return wake.inspect_bastion_veto(now=100_400, read_entries=read_entries).flags
+
+        self.assertEqual(read_veto(), (None, None, None))
+        self.assertEqual(self.check(read_veto=read_veto), "veto_or_unknown")
 
     def test_bastion_veto_requires_all_three_typed_observations(self):
         clear = {"disabled": False, "sleep_intended": None, "lock_present": False}
