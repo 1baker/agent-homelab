@@ -82,6 +82,34 @@ def test_positive_clear_retires_proof_only_after_durable_attempt_and_confirmatio
     assert recovered.snapshot()["publication"] == newer
 
 
+def test_restart_refuses_unordered_publication_and_keeps_writer_spent(store):
+    send = Mock(return_value=ClearConfirmation(retention_warning=False))
+    capture(store).deliver(send)
+    recovered = opened(FixtureStore(store.path))
+    previous = recovered.snapshot()
+    same_second = {"generation": "2" * 32, "at": PUBLICATION["at"]}
+
+    with pytest.raises(ValueError, match="stale"):
+        recovered.arm(same_second, action="sleep", published_boot_at=90)
+    assert recovered.snapshot() == previous
+    with pytest.raises(ValueError, match="captured"):
+        recovered.deliver(send)
+    send.assert_called_once_with(PROOF)
+
+    later = {"generation": "3" * 32, "at": PUBLICATION["at"] + 1}
+    later_proof = PROOF.replace(b"1" * 32, b"3" * 32).replace(b'"at":110', b'"at":111')
+    recovered.arm(later, action="sleep", published_boot_at=90)
+    recovered.capture(later_proof)
+    recovered.deliver(send)
+
+    restarted = opened(FixtureStore(store.path))
+    for delayed in (PUBLICATION, same_second):
+        with pytest.raises(ValueError, match="stale"):
+            restarted.arm(delayed, action="sleep", published_boot_at=90)
+    assert restarted.snapshot()["publication"] == later
+    assert [call.args for call in send.call_args_list] == [(PROOF,), (later_proof,)]
+
+
 def test_journal_joins_fixed_writer_with_identical_proof_bytes(store, monkeypatch):
     journal = capture(store)
     sent = []

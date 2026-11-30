@@ -101,7 +101,11 @@ class WindowsProofJournal:
         return payload
 
     def arm(self, publication, *, action, published_boot_at):
-        """Bind a fresh journal to an already confirmed bastion publication."""
+        """Bind an already confirmed publication after the previous one.
+
+        Publication timestamps have whole-second resolution. A tie provides no
+        ordering evidence and must leave the confirmed record in place.
+        """
         previous, current = self._load()
         if not _valid_publication(publication):
             raise ValueError("invalid confirmed Windows sleep publication")
@@ -109,7 +113,7 @@ class WindowsProofJournal:
             if current["state"] != "confirmed":
                 raise ValueError("Windows proof journal has an unresolved publication")
             old = current["publication"]
-            if publication["generation"] == old["generation"] or publication["at"] < old["at"]:
+            if publication["generation"] == old["generation"] or publication["at"] <= old["at"]:
                 raise ValueError("Windows sleep publication already recorded or stale")
         self._persist(
             previous,
