@@ -37,6 +37,13 @@ class FakeWin32:
             ("parent", "proofs"): "private",
             ("private", "worker.log"): "journal",
         }
+        self.canonical = {
+            "root": "\\",
+            "parent": r"\fixture",
+            "private": r"\fixture\proofs",
+            "journal": r"\fixture\proofs\worker.log",
+        }
+        self.enforce_directory_options = False
         self.handles = {ROOT: "root"}
         self.next_handle = ROOT + 1
         self.opens = []
@@ -67,6 +74,7 @@ class FakeWin32:
                 CloseHandle=Mock(side_effect=self.close_handle),
                 GetFileInformationByHandleEx=Mock(side_effect=self.file_info),
                 GetVolumeInformationByHandleW=Mock(side_effect=self.volume_info),
+                GetFinalPathNameByHandleW=Mock(side_effect=self.canonical_name),
                 LocalFree=Mock(side_effect=self.free),
                 LockFileEx=Mock(side_effect=self.lock_file),
                 UnlockFileEx=Mock(side_effect=self.unlock_file),
@@ -104,6 +112,8 @@ class FakeWin32:
         label = ctypes.string_at(name.buffer, name.length).decode("utf-16-le")
         parent = self.handles[attrs.root]
         self.opens.append((parent, label, access, share, options))
+        if self.enforce_directory_options and options & 1 and options & 0x00200000:
+            return -1
         target = self.names.get((parent, label))
         if target is None:
             return -1
@@ -141,6 +151,15 @@ class FakeWin32:
         assert length >= 5
         filesystem.value = self.objects[self.handles[handle]].filesystem
         return 1
+
+    def canonical_name(self, handle, buffer, size, flags):
+        assert flags == 4
+        path = self.canonical.get(self.handles[handle])
+        if path is None:
+            return 0
+        assert size > len(path)
+        buffer.value = path
+        return len(path.encode("utf-16-le")) // 2
 
     def security(self, handle, kind, flags, owner, group, dacl, sacl, descriptor):
         assert self.handles[handle] in ("private", "journal")
@@ -234,7 +253,8 @@ def test_native_handle_calls_join_the_existing_journal_and_release_handle_custod
     with pytest.raises(OSError, match="binding is closed"):
         store.load()
 
-    assert all(share == 3 and options & 0x00200020 == 0x00200020 for _, _, _, share, options in api.opens)
+    assert all(share == 3 for _, _, _, share, _ in api.opens)
+    assert all(options in (0x21, 0x00200060) for _, _, _, _, options in api.opens)
     assert [record[1] for record in api.opens if record[2] & 0x40000000] == ["worker.log"]
     assert all((options & 0x41) in (1, 0x40) for _, _, _, _, options in api.opens)
 
@@ -368,3 +388,37 @@ def test_native_factory_without_fake_is_closed_outside_windows(monkeypatch):
     monkeypatch.setattr(binding, "sys", SimpleNamespace(platform="linux"))
     with pytest.raises(OSError, match="requires Windows"):
         binding._Win32NtfsCalls()
+
+
+def test_directory_open_options_work_with_the_documented_directory_contract():
+    api = FakeWin32()
+    api.enforce_directory_options = True
+    with api.bind() as store:
+        assert store.load() is None
+    assert api.handles == {ROOT: "root"}
+
+
+@pytest.mark.parametrize("role", ["directory", "file"])
+def test_native_binding_rejects_a_same_object_short_name_alias(role):
+    api = FakeWin32()
+    if role == "directory":
+        api.names[("root", "FIXTUR~1")] = "parent"
+        bound = api.bind(directories=("FIXTUR~1", "proofs"))
+    else:
+        api.names[("private", "WORKER~1.LOG")] = "journal"
+        bound = api.bind(journal_name="WORKER~1.LOG")
+    with pytest.raises(PermissionError, match="child binding"):
+        with bound:
+            pytest.fail("a short-name alias bound to the exact same file ID")
+    assert api.handles == {ROOT: "root"}
+    assert api.writes == 0
+
+
+def test_missing_normalized_name_refuses_state_access():
+    api = FakeWin32()
+    with api.bind() as store:
+        del api.canonical["journal"]
+        with pytest.raises(OSError, match="normalized NTFS handle name was unconfirmed"):
+            store.replace(None, b"would append")
+        assert api.writes == 0
+    assert api.handles == {ROOT: "root"}

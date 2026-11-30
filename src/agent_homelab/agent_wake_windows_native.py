@@ -48,6 +48,8 @@ DACL_SECURITY_INFORMATION = 0x00000004
 SE_DACL_PRESENT = 0x0004
 SE_DACL_PROTECTED = 0x1000
 MAX_FILE_BYTES = 2**63 - 1
+MAX_PATH_CHARS = 32768
+VOLUME_NAME_NONE = 4  # Request the normalized, volume-relative name.
 INVALID_HANDLE = HANDLE(-1).value
 
 
@@ -160,6 +162,7 @@ class _Win32NtfsCalls:
         )
         self._close = _bind(kernel, "CloseHandle", BOOL, HANDLE)
         self._info = _bind(kernel, "GetFileInformationByHandleEx", BOOL, HANDLE, DWORD, ptr, DWORD)
+        self._final_path = _bind(kernel, "GetFinalPathNameByHandleW", DWORD, HANDLE, ptr, DWORD, DWORD)
         self._volume = _bind(
             kernel, "GetVolumeInformationByHandleW", BOOL, HANDLE, ptr, DWORD, ptr, ptr, ptr, ptr, DWORD
         )
@@ -213,14 +216,14 @@ class _Win32NtfsCalls:
             access |= FILE_TRAVERSE
         elif writable:
             access |= GENERIC_READ | GENERIC_WRITE
-        kind = FILE_DIRECTORY_FILE if directory else FILE_NON_DIRECTORY_FILE
+        kind = FILE_DIRECTORY_FILE if directory else FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT
         result = self._open(
             ctypes.byref(handle),
             access,
             ctypes.byref(attributes),
             ctypes.byref(status),
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT,
         )
         if not _valid_handle(handle.value):
             raise OSError("Windows retained NTFS child open failed")
@@ -255,6 +258,16 @@ class _Win32NtfsCalls:
             bool(tag.attributes & FILE_ATTRIBUTE_REPARSE_POINT),
             standard.links,
         )
+
+    def canonical_name(self, handle):
+        buffer = ctypes.create_unicode_buffer(MAX_PATH_CHARS)
+        length = self._final_path(handle, buffer, len(buffer), VOLUME_NAME_NONE)
+        if not 0 < length < len(buffer):
+            raise OSError("Windows normalized NTFS handle name was unconfirmed")
+        path = buffer.value
+        if not path.startswith("\\") or path.startswith("\\\\") or len(path.encode("utf-16-le")) != length * 2:
+            raise OSError("Windows normalized NTFS handle name was invalid")
+        return path
 
     def _free_local(self, value):
         if value.value and self._free(value):
@@ -409,10 +422,17 @@ class _RetainedJournalApi:
                 return False
             parent = self._root
             _require_layout(self._native, parent, self._volume_serial, directory=True)
+            expected_name = self._native.canonical_name(parent).rstrip("\\")
             for label, held, is_dir in self._bindings:
+                expected_name += "\\" + label
                 original = _require_layout(self._native, held, self._volume_serial, directory=is_dir)
+                if self._native.canonical_name(held) != expected_name:
+                    return False
                 with self._native.open_relative(parent, label, directory=is_dir) as current:
-                    if _require_layout(self._native, current, self._volume_serial, directory=is_dir) != original:
+                    if (
+                        _require_layout(self._native, current, self._volume_serial, directory=is_dir) != original
+                        or self._native.canonical_name(current) != expected_name
+                    ):
                         return False
                 parent = held
             return True
