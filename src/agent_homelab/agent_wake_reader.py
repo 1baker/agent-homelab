@@ -9,7 +9,8 @@ def observe_windows_snapshot(wsl_snapshot, *, read_clock, read_bastion_entries):
     """Return an owner observation using a fresh bastion read for known busy.
 
     The supplied path is the qualified Windows view of WSL's state.json.
-    read_bastion_entries must read the authoritative bastion, without a cache.
+    read_bastion_entries must make one fresh, coordinated read on the
+    authoritative bastion under the qualified veto writer protocol.
     """
     try:
         with Path(wsl_snapshot).open("rb") as stream:

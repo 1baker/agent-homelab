@@ -135,7 +135,10 @@ def read_wake_record(stream):
     payload = stream.read(WAKE_RECORD_BYTES + 1)
     if len(payload) > WAKE_RECORD_BYTES:
         raise ValueError("wake record exceeds size limit")
-    return json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields)
+    try:
+        return json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except RecursionError as exc:
+        raise ValueError("wake record nesting exceeds the parser limit") from exc
 
 
 def inspect_bastion_veto(*, now, read_entries, pc_reachable=False, pc_state=None):
