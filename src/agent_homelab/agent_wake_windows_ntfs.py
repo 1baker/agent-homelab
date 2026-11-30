@@ -164,11 +164,11 @@ class WindowsNTFSProofStore:
             raise ValueError("invalid Windows NTFS proof store image")
         with self._locked():
             size, ordinal, current = self._terminal()
+            self._verify_handles()
             if current != expected:
                 return False
             if size > _MAX_FILE_BYTES - _FRAME_BYTES:
                 raise OSError("Windows NTFS proof store has no append space")
-            self._verify_handles()
             frame = _frame(ordinal + 1, new)
             written = self._api.write_at(self._file, size, frame)
             if type(written) is not int or written != len(frame):

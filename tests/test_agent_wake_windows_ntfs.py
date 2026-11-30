@@ -155,6 +155,29 @@ def test_unconfirmed_windows_query_does_not_become_initial_absence(monkeypatch):
     assert api.writes == 0
 
 
+@pytest.mark.parametrize("role", ["directory", "file"])
+def test_stale_compare_refuses_dacl_drift_during_terminal_read(monkeypatch, role):
+    api = FakeWindows()
+    store = api.open()
+    assert store.replace(None, b"saved proof")
+    before = api.durable
+    handle = getattr(api, role)
+    read = api.read_at
+
+    def read_then_change_acl(file, offset, count):
+        data = read(file, offset, count)
+        if offset:
+            observed = api.inspect(handle)
+            api.information[handle] = replace(observed, identity=replace(observed.identity, dacl_sha256=b"x" * 32))
+        return data
+
+    monkeypatch.setattr(api, "read_at", read_then_change_acl)
+    with pytest.raises(PermissionError, match="handle changed"):
+        store.replace(b"stale proof", b"would append")
+    assert api.writes == 1
+    assert api.image == api.durable == before
+
+
 def test_drift_during_flush_prevents_durable_success(monkeypatch):
     api = FakeWindows()
     flush = api.flush
