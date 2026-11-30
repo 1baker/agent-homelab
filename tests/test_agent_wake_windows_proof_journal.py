@@ -4,10 +4,13 @@ import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from io import BytesIO
 from threading import Barrier
+from unittest.mock import Mock
 
 import pytest
 
+from agent_homelab import agent_wake_wsl_transport as transport
 from agent_homelab.agent_wake_windows_proof_journal import WindowsProofJournal
 from agent_homelab.agent_wake_wsl_transport import ClearConfirmation
 
@@ -77,6 +80,39 @@ def test_positive_clear_retires_proof_only_after_durable_attempt_and_confirmatio
     newer = {"generation": "2" * 32, "at": 121}
     recovered.arm(newer, action="sleep", published_boot_at=100)
     assert recovered.snapshot()["publication"] == newer
+
+
+def test_journal_joins_fixed_writer_with_identical_proof_bytes(store, monkeypatch):
+    journal = capture(store)
+    sent = []
+
+    class ProofPipe(BytesIO):
+        def write(self, payload):
+            assert opened(FixtureStore(store.path)).snapshot()["state"] == "attempted"
+            sent.append(payload)
+            return super().write(payload)
+
+    child = Mock(stdin=ProofPipe(), stdout=BytesIO(b"cleared\n"), stderr=BytesIO(transport.RETENTION_WARNING))
+    child.wait.return_value = child.poll.return_value = 0
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(transport, "Popen", launch)
+
+    def fixed_route(payload):
+        return transport.bind_bastion_sleep_clear(
+            wsl_executable=r"C:\Windows\System32\wsl.exe",
+            distribution="Fixture",
+            linux_user="fixture_user",
+            bastion_alias="fixture.invalid",
+            remote_writer="/opt/example/clear-veto",
+            verify_limited_route=lambda: True,
+            proof=payload,
+        )()
+
+    assert journal.deliver(fixed_route) == ClearConfirmation(retention_warning=True)
+    assert sent == [PROOF]
+    launch.assert_called_once()
+    assert journal.snapshot()["state"] == "confirmed"
+    assert journal.snapshot()["proof"] is None
 
 
 @pytest.mark.parametrize("returned", [None, True, ClearConfirmation(retention_warning=1)])
