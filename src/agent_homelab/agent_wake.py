@@ -4,15 +4,35 @@ Times are integer seconds on a qualified continuous clock. Readers supply a
 complete observation or unknown. No timer, network transport or wake sender.
 """
 
+import json
 from concurrent.futures import Future, wait
 from queue import SimpleQueue
 from threading import Thread
 from time import monotonic
+from typing import NamedTuple
 
 REASONS = ("turn", "handoff", "pro", "helper", "waiter")
 FRESH_SECONDS = 300
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 1
+BUSY_INPUT_FIELDS = {
+    "at",
+    "seq",
+    "turns",
+    "live_handoff_age",
+    "pro_pending",
+    "helpers_active",
+    "claude_unclaimed",
+    "claude_running",
+}
+
+
+class BastionVeto(NamedTuple):
+    flags: tuple[bool | None, bool | None, bool | None]
+    stale_sleep_marker: bool
+
+
+UNKNOWN_VETO = BastionVeto((None, None, None), False)
 
 
 def _nonnegative(value):
@@ -55,6 +75,34 @@ def busy_state(*, now, seq, turns, live_handoff_age, pro_pending, helpers_active
     return dict(at=now, seq=seq, reasons=reasons, busy=bool(reasons))
 
 
+def collect_busy_snapshot(*, now, read_inputs):
+    """Serialize a qualified metadata view at its original observation time.
+
+    The caller binds the reader and supplies its continuous-clock comparison
+    time. Reader I/O and decode failures and unencodable states yield None
+    (UNKNOWN), which must never be published as idle.
+    """
+    if not _nonnegative(now):
+        return None
+    try:
+        inputs = read_inputs()
+    except (OSError, ValueError):
+        return None
+    if type(inputs) is not dict or set(inputs) != BUSY_INPUT_FIELDS:
+        return None
+    fields = inputs.copy()
+    at = fields.pop("at")
+    if not _nonnegative(at) or not 0 <= now - at <= FRESH_SECONDS:
+        return None
+    state = busy_state(now=at, **fields)
+    if state is None:
+        return None
+    try:
+        return (json.dumps(state, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+    except ValueError:
+        return None
+
+
 def _valid(state):
     if type(state) is not dict or set(state) != {"at", "seq", "busy", "reasons"}:
         return False
@@ -67,6 +115,46 @@ def _valid(state):
         and len(set(reasons)) == len(reasons)
         and state["busy"] is bool(reasons)
     )
+
+
+def inspect_bastion_veto(*, now, read_entries, pc_reachable=False, pc_state=None):
+    """Read all authoritative veto entries for this decision.
+
+    A qualified reader returns disabled/lock_present booleans and the
+    sleep_intended marker record or explicit None for confirmed absence.
+    Reader I/O and decode failures yield UNKNOWN.
+    """
+    if not _nonnegative(now):
+        return UNKNOWN_VETO
+    try:
+        entries = read_entries()
+    except (OSError, ValueError):
+        return UNKNOWN_VETO
+    if type(entries) is not dict or set(entries) != {"disabled", "sleep_intended", "lock_present"}:
+        return UNKNOWN_VETO
+    disabled = entries["disabled"]
+    lock_present = entries["lock_present"]
+    if type(disabled) is not bool or type(lock_present) is not bool:
+        return UNKNOWN_VETO
+    marker = entries["sleep_intended"]
+    if marker is None:
+        return BastionVeto((disabled, False, lock_present), False)
+    if (
+        type(marker) is not dict
+        or set(marker) != {"generation", "at"}
+        or type(marker["generation"]) is not str
+        or not marker["generation"]
+        or not _nonnegative(marker["at"])
+        or marker["at"] > now
+    ):
+        return UNKNOWN_VETO
+    stale = (
+        pc_reachable is True
+        and now - marker["at"] > 12 * 3600
+        and _valid(pc_state)
+        and 0 <= now - pc_state["at"] <= FRESH_SECONDS
+    )
+    return BastionVeto((disabled, True, lock_present), stale)
 
 
 def _read_observations(observations, requests):
