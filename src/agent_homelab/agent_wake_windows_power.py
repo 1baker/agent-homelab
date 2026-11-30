@@ -82,10 +82,10 @@ class WindowsPowerNotifications:
         self._ready = Event()
         self._lifecycle = Lock()
         self._guard = Condition()
-        self._observe = Lock()
         self._started = False
         self._active = False
-        self._pending = 0
+        self._admitted = 0
+        self._completed = 0
         self._cancel = None
         self._proof = None
         self._fault = False
@@ -110,26 +110,32 @@ class WindowsPowerNotifications:
         with self._guard:
             if not self._active or self._ready.is_set():
                 return ERROR_SUCCESS
-            self._pending += 1
+            position = self._admitted
+            self._admitted += 1
         try:
             observed_at = self._clock()
-            with self._observe:
-                if self._ready.is_set():
-                    return ERROR_SUCCESS
-                self._proof = self._observer.power_event(code, observed_at)
-                if self._proof is not None:
-                    self._ready.set()
-            return ERROR_SUCCESS
-        except Exception:
-            with self._observe:
-                self._fault = True
+        except BaseException:
+            observed_at = None
+        with self._guard:
+            # Preserve entry order even if a later callback finishes timestamping first.
+            self._guard.wait_for(lambda: self._completed == position)
+        try:
+            if self._ready.is_set():
+                return ERROR_SUCCESS
+            if observed_at is None:
+                raise ValueError("Windows power notification time unavailable")
+            self._proof = self._observer.power_event(code, observed_at)
+            if self._proof is not None:
                 self._ready.set()
+            return ERROR_SUCCESS
+        except BaseException:
+            self._fault = True
+            self._ready.set()
             return ERROR_GEN_FAILURE
         finally:
             with self._guard:
-                self._pending -= 1
-                if self._pending == 0:
-                    self._guard.notify_all()
+                self._completed += 1
+                self._guard.notify_all()
 
     def wait(self, timeout):
         """Report that a proof or callback failure is ready for finish()."""
@@ -143,7 +149,7 @@ class WindowsPowerNotifications:
                 return None
             with self._guard:
                 self._active = False
-                self._guard.wait_for(lambda: self._pending == 0)
+                self._guard.wait_for(lambda: self._completed == self._admitted)
                 proof, self._proof = self._proof, None
             # Release the callback guard before unregistering so late callbacks can return.
             cancel()

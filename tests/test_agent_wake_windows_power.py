@@ -197,6 +197,58 @@ def test_return_keeps_its_entry_time_while_an_earlier_callback_drains():
     assert owner.finish() == b"111"
 
 
+@pytest.mark.parametrize(
+    ("first_code", "second_code", "first_at", "second_at", "has_proof"),
+    [(SUSPEND, PHYSICAL_RETURN, 111, 112, True), (PHYSICAL_RETURN, SUSPEND, 112, 112, False)],
+)
+def test_callback_dispatch_keeps_admission_order(
+    clock, monkeypatch, first_code, second_code, first_at, second_at, has_proof
+):
+    api = FakePower()
+    clock[0] = 113
+    first_stamped, second_reached_dispatch, release_first = Event(), Event(), Event()
+
+    def read_entry_time():
+        if not first_stamped.is_set():
+            first_stamped.set()
+            assert release_first.wait(2)
+            return first_at
+        return second_at
+
+    owner = power.WindowsPowerNotifications(observer(clock), api=api, read_clock=read_entry_time)
+    original_wait = owner._guard.wait_for
+
+    def notice_second_wait(predicate):
+        if not predicate():
+            second_reached_dispatch.set()
+        return original_wait(predicate)
+
+    monkeypatch.setattr(owner._guard, "wait_for", notice_second_wait)
+    owner.start()
+    callback = api.callbacks[0]
+
+    def deliver_second():
+        try:
+            return callback(second_code)
+        finally:
+            second_reached_dispatch.set()
+
+    with ThreadPoolExecutor(max_workers=2) as callbacks:
+        first = callbacks.submit(callback, first_code)
+        try:
+            assert first_stamped.wait(2)
+            second = callbacks.submit(deliver_second)
+            assert second_reached_dispatch.wait(2)
+        finally:
+            release_first.set()
+        assert first.result(timeout=2) == second.result(timeout=2) == 0
+    result = owner.finish()
+    if has_proof:
+        assert json.loads(result)["captured_at"] == second_at
+    else:
+        assert result is None
+
+
 class NativeFunction:
     def __init__(self, function):
         self.function = function
