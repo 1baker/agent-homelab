@@ -32,6 +32,9 @@ ROLES = frozenset({"provision", "sleep-publish", "disable", "sleep-clear", "reco
 PUBLICATION_RECEIPT = "sleep-publication.json"
 NEXT_INPUT_RECEIPT = "sleep-next-input.json"
 PROOF_INPUT_SECONDS = 2
+TERMINAL_PROOF_LIMIT = 4096
+TERMINAL_PROOF_WARN = TERMINAL_PROOF_LIMIT - TERMINAL_PROOF_LIMIT // 5
+TERMINAL_PROOF_PATTERN = re.compile(r"sleep-cleared-[0-9a-f]{32}\.json")
 
 
 def _directory(stack, parent, name, *, private=False):
@@ -197,6 +200,18 @@ def _fresh_capture(receipt, now):
     return _valid_capture(receipt) and 0 <= now - receipt["captured_at"] <= FRESH_SECONDS
 
 
+def _check_terminal_capacity(authority):
+    retained = 0
+    with os.scandir(authority) as entries:
+        for entry in entries:
+            if TERMINAL_PROOF_PATTERN.fullmatch(entry.name):
+                retained += 1
+                if retained >= TERMINAL_PROOF_LIMIT:
+                    raise ValueError("terminal proof retention ceiling reached")
+    if retained + 1 >= TERMINAL_PROOF_WARN:
+        print("veto terminal proof retention requires review", file=sys.stderr, flush=True)
+
+
 def _receipt_operation(home, role, *, proof=None):
     with _receipt_authority(home) as (authority, identity, check_directory):
         now = time_ns() // 1_000_000_000
@@ -216,6 +231,9 @@ def _receipt_operation(home, role, *, proof=None):
         publication, publication_identity = _read_receipt(authority, PUBLICATION_RECEIPT)
         if not _valid_publication(publication) or publication["at"] > now:
             raise ValueError("invalid sleep publication receipt")
+        terminal = f"sleep-cleared-{publication['generation']}.json"
+        _check_receipt(authority, terminal, None)
+        _check_terminal_capacity(authority)
 
         if proof is not None:
             supplied = _decode_receipt(proof)
@@ -239,9 +257,16 @@ def _receipt_operation(home, role, *, proof=None):
         check_directory()
         _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
         _check_receipt(authority, NEXT_INPUT_RECEIPT, capture_identity)
-        _clear_entry(authority, NEXT_INPUT_RECEIPT)
+        _write_entry(authority, terminal, _receipt_bytes(capture), replace=False)
+        recorded, terminal_identity = _read_receipt(authority, terminal)
+        if recorded != capture:
+            raise ValueError("terminal proof changed")
         _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
         _clear_entry(authority, PUBLICATION_RECEIPT)
+        _check_receipt(authority, NEXT_INPUT_RECEIPT, capture_identity)
+        _check_receipt(authority, terminal, terminal_identity)
+        _clear_entry(authority, NEXT_INPUT_RECEIPT)
+        _check_receipt(authority, terminal, terminal_identity)
         return "cleared"
 
 

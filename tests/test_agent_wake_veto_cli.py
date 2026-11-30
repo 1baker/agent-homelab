@@ -184,6 +184,78 @@ def test_fixed_clear_never_replaces_proof_that_appears_before_publication(prepar
     assert not capsys.readouterr().out
 
 
+def _terminal_receipt(authority, proof):
+    generation = json.loads(proof)["publication"]["generation"]
+    return authority / f"sleep-cleared-{generation}.json"
+
+
+@pytest.mark.parametrize("interrupted", ["sleep-publication.json", "sleep-next-input.json"])
+def test_fixed_clear_retains_terminal_proof_through_retirement(prepared_input, capsys, monkeypatch, interrupted):
+    invoke, authority, marker, proof = prepared_input
+    terminal = _terminal_receipt(authority, proof)
+    discharge = agent_wake_veto_cli._clear_entry
+
+    def interrupted_retirement(parent, name, **kwargs):
+        if name == interrupted:
+            if name == "sleep-next-input.json":
+                os.unlink(name, dir_fd=parent)
+            raise OSError("fixture uncertainty during receipt retirement")
+        return discharge(parent, name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_wake_veto_cli, "_clear_entry", interrupted_retirement)
+        assert invoke("sleep-clear", proof=proof) == 1
+    assert not marker.exists()
+    assert terminal.read_bytes() == proof
+    assert S_IMODE(terminal.stat().st_mode) == 0o600
+    terminal_identity = terminal.stat()
+    # Check the terminal fence alone, with the publication possibly still present.
+    (authority / "sleep-next-input.json").unlink(missing_ok=True)
+    assert invoke("sleep-clear", proof=proof) == 1
+    assert not (authority / "sleep-next-input.json").exists()
+    assert os.path.samestat(terminal_identity, terminal.stat())
+    assert terminal.read_bytes() == proof
+    assert not capsys.readouterr().out
+
+
+def test_newer_clear_preserves_the_earlier_terminal_proof(prepared_input, capsys):
+    invoke, authority, marker, first = prepared_input
+    assert invoke("sleep-clear", proof=first) == 0
+    assert invoke("sleep-publish") == 0
+    publication = json.loads(marker.read_bytes())
+    second = agent_wake_veto_cli._receipt_bytes({"publication": publication, "captured_at": publication["at"]})
+    assert invoke("sleep-clear", proof=second) == 0
+    assert second != first
+    assert _terminal_receipt(authority, first).read_bytes() == first
+    assert _terminal_receipt(authority, second).read_bytes() == second
+    assert not capsys.readouterr().err
+
+
+def test_terminal_proof_retention_warns_and_refuses_at_the_ceiling(prepared_input, capsys, monkeypatch):
+    invoke, authority, marker, first = prepared_input
+    monkeypatch.setattr(agent_wake_veto_cli, "TERMINAL_PROOF_LIMIT", 2, raising=False)
+    monkeypatch.setattr(agent_wake_veto_cli, "TERMINAL_PROOF_WARN", 2, raising=False)
+    retained = authority / ("sleep-cleared-" + "a" * 32 + ".json")
+    retained.write_bytes(b"fixture previously retained proof")
+    retained.chmod(0o600)
+
+    assert invoke("sleep-clear", proof=first) == 0
+    output = capsys.readouterr()
+    assert output.out == "cleared\n"
+    assert "terminal proof retention requires review" in output.err
+    assert invoke("sleep-publish") == 0
+    capsys.readouterr()
+    publication = json.loads(marker.read_bytes())
+    second = agent_wake_veto_cli._receipt_bytes({"publication": publication, "captured_at": publication["at"]})
+    assert invoke("sleep-clear", proof=second) == 1
+    assert marker.exists()
+    assert not (authority / "sleep-next-input.json").exists()
+    assert not _terminal_receipt(authority, second).exists()
+    assert retained.read_bytes() == b"fixture previously retained proof"
+    assert _terminal_receipt(authority, first).read_bytes() == first
+    assert not capsys.readouterr().out
+
+
 def test_fixed_clear_refuses_a_stalled_proof_stream(prepared_input, capsys, monkeypatch):
     _, authority, marker, _ = prepared_input
     inbound, producer = os.pipe()
