@@ -32,14 +32,13 @@ def _capture_response(stream, result):
 
 
 def _launch_once(argv):
+    captured = Future()
     deadline = monotonic() + OUTER_TIMEOUT
     process = Popen(argv, executable=argv[0], shell=False, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL, bufsize=0)
-    captured = Future()
-    reader = Thread(target=_capture_response, args=(process.stdout, captured), daemon=True)
-    started = False
+    reader = None
     try:
+        reader = Thread(target=_capture_response, args=(process.stdout, captured), daemon=True)
         reader.start()
-        started = True
         response = captured.result(timeout=max(0, deadline - monotonic()))
         if process.wait(timeout=max(0, deadline - monotonic())) != 0:
             raise OSError("WSL veto operation exited unsuccessfully")
@@ -49,18 +48,22 @@ def _launch_once(argv):
     except (TimeoutError, TimeoutExpired) as exc:
         raise TimeoutError("WSL veto operation exceeded its deadline") from exc
     finally:
-        if not started:
-            process.stdout.close()
         try:
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=KILL_TIMEOUT)
         except (OSError, TimeoutExpired) as exc:
             raise _UnconfirmedCleanup("WSL veto process exit could not be confirmed") from exc
-        if started:
-            reader.join(timeout=KILL_TIMEOUT)
-            if reader.is_alive():
-                raise _UnconfirmedCleanup("WSL veto output pipe did not close")
+        finally:
+            try:
+                if reader is None or reader.ident is None:
+                    process.stdout.close()
+                else:
+                    reader.join(timeout=KILL_TIMEOUT)
+            except (OSError, RuntimeError) as exc:
+                raise _UnconfirmedCleanup("WSL veto output cleanup failed") from exc
+            if not process.stdout.closed or (reader is not None and reader.is_alive()):
+                raise _UnconfirmedCleanup("WSL veto output cleanup could not be confirmed")
 
 
 def bind_bastion_veto_reader(

@@ -168,6 +168,51 @@ class WakeWslTransportTests(unittest.TestCase):
         self.assertIsNone(self.observe()[2])
         self.launch.assert_called_once()
 
+    def test_reader_start_and_pipe_close_failure_still_reaps_and_blocks_relaunch(self):
+        process = self.process()
+        process.poll.return_value = None
+        with (
+            patch.object(transport.Thread, "start", side_effect=RuntimeError("reader start failed")),
+            patch.object(process.stdout, "close", side_effect=OSError("pipe close failed")),
+        ):
+            self.assertIsNone(self.observe()[2])
+
+        replacement = Mock(stdout=BytesIO(CLEAR))
+        replacement.wait.return_value = replacement.poll.return_value = 0
+        self.launch.return_value = replacement
+        self.assertIsNone(self.observe()[2])
+        self.launch.assert_called_once()
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=transport.KILL_TIMEOUT)
+
+    def test_reader_creation_failure_still_cleans_up(self):
+        process = self.process()
+        process.poll.return_value = None
+        with patch.object(transport, "Thread", side_effect=RuntimeError("reader creation failed")):
+            self.assertIsNone(self.observe()[2])
+        self.assertTrue(process.stdout.closed)
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=transport.KILL_TIMEOUT)
+
+    def test_process_readback_failure_still_closes_unowned_pipe(self):
+        process = self.process()
+        process.poll.side_effect = OSError("cannot read process state")
+        with patch.object(transport.Thread, "start", side_effect=RuntimeError("reader start failed")):
+            self.assertIsNone(self.observe()[2])
+        self.assertTrue(process.stdout.closed)
+        self.assertIsNone(self.observe()[2])
+        self.launch.assert_called_once()
+
+    def test_started_reader_pipe_close_failure_blocks_relaunch(self):
+        process = self.process()
+        with patch.object(process.stdout, "close", side_effect=OSError("pipe close failed")):
+            self.assertIsNone(self.observe()[2])
+        replacement = Mock(stdout=BytesIO(CLEAR))
+        replacement.wait.return_value = replacement.poll.return_value = 0
+        self.launch.return_value = replacement
+        self.assertIsNone(self.observe()[2])
+        self.launch.assert_called_once()
+
     def test_complete_but_late_response_stays_unknown(self):
         self.process()
         with patch.object(transport, "monotonic", side_effect=(10, 10, 17, 18)):
