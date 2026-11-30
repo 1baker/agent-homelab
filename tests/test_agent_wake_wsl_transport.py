@@ -223,3 +223,168 @@ class WakeWslTransportTests(unittest.TestCase):
         ticks = iter((1000, 1301))
         self.assertEqual(self.observe(lambda: next(ticks)), (1301, None, None))
         self.launch.assert_called_once()
+
+
+PROOF = b'{"publication":{"generation":"11111111111111111111111111111111","at":100},"captured_at":101}\n'
+ACK = b"cleared\n"
+WARNING = b"veto terminal proof retention requires review\n"
+WRITER_ROUTE = {key: value for key, value in ROUTE.items() if key != "remote_reader"}
+WRITER_ROUTE["remote_writer"] = "/opt/example/clear-veto"
+
+
+class ProofSink(BytesIO):
+    def close(self):
+        if not self.closed:
+            self.sent = self.getvalue()
+        super().close()
+
+
+class WakeWslWriterTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.qualify = Mock(return_value=True)
+        self.launch = self.enterContext(patch.object(transport, "Popen"))
+
+    def bind(self, proof=PROOF, **route):
+        return transport.bind_bastion_sleep_clear(
+            **{**WRITER_ROUTE, **route}, verify_limited_route=self.qualify, proof=proof
+        )
+
+    def process(self, stdout=ACK, stderr=b"", status=0, stdin=None):
+        process = self.launch.return_value
+        process.stdin = ProofSink() if stdin is None else stdin
+        process.stdout = BytesIO(stdout)
+        process.stderr = BytesIO(stderr)
+        process.wait.return_value = status
+        process.poll.return_value = status
+        return process
+
+    def test_qualified_writer_sends_exact_bytes_and_returns_one_confirmation(self):
+        process = self.process(stderr=WARNING)
+        clear = self.bind()
+        self.assertTrue(clear().retention_warning)
+        self.assertEqual(process.stdin.sent, PROOF)
+        self.assertTrue(process.stdin.closed and process.stdout.closed and process.stderr.closed)
+        argv = self.launch.call_args.args[0]
+        self.assertEqual(argv[-2:], ("fixture.invalid", "/opt/example/clear-veto"))
+        self.assertIn("-oStrictHostKeyChecking=yes", argv)
+        self.assertNotIn(PROOF.decode(), argv)
+        self.assertEqual(self.launch.call_args.kwargs["stdin"], PIPE)
+        self.assertEqual(self.launch.call_args.kwargs["stderr"], PIPE)
+        with self.assertRaises(TypeError):
+            clear(b"replace-request")
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_called_once()
+
+    def test_binding_rejects_invalid_proof_or_writer_path(self):
+        for proof in (b"", b"x" * (WAKE_RECORD_BYTES + 1), b"truncated", bytearray(PROOF)):
+            with self.subTest(proof_type=type(proof)), self.assertRaises(ValueError):
+                self.bind(proof)
+        with self.assertRaises(ValueError):
+            self.bind(remote_writer="/opt/example/../clear-veto")
+        self.launch.assert_not_called()
+
+    def test_no_effect_on_unqualified_route(self):
+        self.qualify.return_value = False
+        clear = self.bind()
+        with self.assertRaises(PermissionError):
+            clear()
+        self.launch.assert_not_called()
+
+    def test_unconfirmed_result_spends_the_attempt(self):
+        for stdout, stderr, status in (
+            (ACK[:-1], b"", 0),
+            (ACK + ACK, b"", 0),
+            (ACK, b"unexpected output\n", 0),
+            (ACK, b"x" * (WAKE_RECORD_BYTES + 1), 0),
+            (ACK, b"", 1),
+        ):
+            with self.subTest(status=status, stdout_size=len(stdout), stderr_size=len(stderr)):
+                self.launch.reset_mock()
+                self.process(stdout=stdout, stderr=stderr, status=status)
+                clear = self.bind()
+                with self.assertRaises((OSError, ValueError)):
+                    clear()
+                with self.assertRaisesRegex(OSError, "already attempted"):
+                    clear()
+                self.launch.assert_called_once()
+
+    def test_partial_input_cannot_confirm_even_with_clean_stdout(self):
+        class ShortPipe(ProofSink):
+            def write(self, payload):
+                return super().write(payload[:3])
+
+        process = self.process(stdin=ShortPipe())
+        clear = self.bind()
+        with self.assertRaises(OSError):
+            clear()
+        self.assertEqual(process.stdin.sent, PROOF[:3])
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_called_once()
+
+    def test_stalled_input_terminates_and_never_replays(self):
+        released = Event()
+
+        class StalledPipe(ProofSink):
+            def write(self, payload):
+                if not released.wait(2):
+                    raise OSError("test process did not release input")
+                return super().write(payload)
+
+        process = self.process(stdin=StalledPipe())
+        process.poll.return_value = None
+        process.kill.side_effect = released.set
+        clear = self.bind()
+        with patch.object(transport, "OUTER_TIMEOUT", 0.05), self.assertRaises(TimeoutError):
+            clear()
+        process.kill.assert_called_once()
+        self.assertTrue(process.stdin.closed and process.stdout.closed and process.stderr.closed)
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_called_once()
+
+    def test_uncertain_pipe_cleanup_withholds_confirmation(self):
+        process = self.process()
+        clear = self.bind()
+        with patch.object(process.stderr, "close", side_effect=OSError("close failed")), self.assertRaises(OSError):
+            clear()
+        self.assertTrue(process.stdin.closed and process.stdout.closed)
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_called_once()
+
+    def test_writer_coordination_failure_refuses_before_spawn(self):
+        self.process()
+        clear = self.bind()
+        first_future = transport.Future()
+        with (
+            patch.object(transport, "Future", side_effect=(first_future, MemoryError("fixture allocation failure"))),
+            self.assertRaises(MemoryError),
+        ):
+            clear()
+        self.launch.assert_not_called()
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_not_called()
+
+    def test_post_spawn_pipe_lookup_failure_kills_and_closes_remaining_pipes(self):
+        process = self.process()
+        process.poll.return_value = None
+
+        class BrokenPipeLookup:
+            def __getattr__(self, name):
+                if name == "stderr":
+                    raise OSError("fixture could not resolve the diagnostic pipe")
+                return getattr(process, name)
+
+        self.launch.return_value = BrokenPipeLookup()
+        clear = self.bind()
+        with self.assertRaises(OSError):
+            clear()
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=transport.KILL_TIMEOUT)
+        self.assertTrue(process.stdin.closed and process.stdout.closed)
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_called_once()
