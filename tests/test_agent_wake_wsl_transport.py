@@ -353,3 +353,38 @@ class WakeWslWriterTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "already attempted"):
             clear()
         self.launch.assert_called_once()
+
+    def test_writer_coordination_failure_refuses_before_spawn(self):
+        self.process()
+        clear = self.bind()
+        first_future = transport.Future()
+        with (
+            patch.object(transport, "Future", side_effect=(first_future, MemoryError("fixture allocation failure"))),
+            self.assertRaises(MemoryError),
+        ):
+            clear()
+        self.launch.assert_not_called()
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_not_called()
+
+    def test_post_spawn_pipe_lookup_failure_kills_and_closes_remaining_pipes(self):
+        process = self.process()
+        process.poll.return_value = None
+
+        class BrokenPipeLookup:
+            def __getattr__(self, name):
+                if name == "stderr":
+                    raise OSError("fixture could not resolve the diagnostic pipe")
+                return getattr(process, name)
+
+        self.launch.return_value = BrokenPipeLookup()
+        clear = self.bind()
+        with self.assertRaises(OSError):
+            clear()
+        process.kill.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=transport.KILL_TIMEOUT)
+        self.assertTrue(process.stdin.closed and process.stdout.closed)
+        with self.assertRaisesRegex(OSError, "already attempted"):
+            clear()
+        self.launch.assert_called_once()

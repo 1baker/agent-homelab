@@ -50,18 +50,19 @@ def _send_proof(stream, result, proof):
         result.set_exception(exc)
 
 
-def _close_pipes(work, threads):
+def _close_pipes(process, work, threads):
     failure = None
-    for index, (stream, _, _) in enumerate(work):
+    for index, (pipe_name, _, _) in enumerate(work):
         thread = threads[index] if index < len(threads) else None
         try:
+            stream = getattr(process, pipe_name)
             if thread is None or thread.ident is None:
                 stream.close()
             else:
                 thread.join(timeout=KILL_TIMEOUT)
             if not stream.closed or (thread is not None and thread.is_alive()):
                 raise OSError("WSL veto pipe closure could not be confirmed")
-        except (OSError, RuntimeError) as exc:
+        except (AttributeError, OSError, RuntimeError) as exc:
             failure = exc
     if failure is not None:
         raise _UnconfirmedCleanup("WSL veto pipe cleanup failed") from failure
@@ -70,6 +71,12 @@ def _close_pipes(work, threads):
 def _launch_once(argv, *, proof=None):
     captured = Future()
     writing = proof is not None
+    work = [("stdout", _capture_response, (captured,))]
+    if writing:
+        sent = Future()
+        diagnostics = Future()
+        work.extend([("stderr", _capture_response, (diagnostics,)), ("stdin", _send_proof, (sent, proof))])
+    threads = []
     deadline = monotonic() + OUTER_TIMEOUT
     process = Popen(
         argv,
@@ -80,14 +87,9 @@ def _launch_once(argv, *, proof=None):
         stderr=PIPE if writing else DEVNULL,
         bufsize=0,
     )
-    work = [(process.stdout, _capture_response, (captured,))]
-    if writing:
-        sent = Future()
-        diagnostics = Future()
-        work.extend([(process.stderr, _capture_response, (diagnostics,)), (process.stdin, _send_proof, (sent, proof))])
-    threads = []
     try:
-        for stream, target, args in work:
+        for pipe_name, target, args in work:
+            stream = getattr(process, pipe_name)
             worker = Thread(target=target, args=(stream, *args), daemon=True)
             threads.append(worker)
             worker.start()
@@ -110,7 +112,7 @@ def _launch_once(argv, *, proof=None):
         except (OSError, TimeoutExpired) as exc:
             raise _UnconfirmedCleanup("WSL veto process exit could not be confirmed") from exc
         finally:
-            _close_pipes(work, threads)
+            _close_pipes(process, work, threads)
 
 
 def _fixed_veto_argv(wsl_executable, distribution, linux_user, bastion_alias, remote_command):
