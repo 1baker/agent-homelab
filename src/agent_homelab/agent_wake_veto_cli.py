@@ -71,8 +71,8 @@ def _provision(home):
             _check_lock(authority, identity)
             _require_no_pending(authority)
             _sync_lock_state(fd, VETO_READY)
-        _check_lock(authority, identity)
         os.fsync(authority)
+        _check_lock(authority, identity)
 
 
 def main():

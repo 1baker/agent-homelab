@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
@@ -52,6 +53,37 @@ def test_provision_is_idempotent_and_retains_one_stable_lock(bound_cli, capsys):
     assert lock.stat().st_ino == existing.st_ino
     assert manual_disable.exists()
     assert capsys.readouterr().out == "provisioned\nprovisioned\n"
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["first-run", "repeat"])
+def test_provision_rejects_lock_replacement_during_final_sync(bound_cli, capsys, monkeypatch, repeat):
+    invoke, home, _ = bound_cli
+    if repeat:
+        assert invoke("provision") == 0
+        capsys.readouterr()
+    authority = home / ".local/state/agent-wake"
+    lock = authority / "veto.lock"
+    retained = authority / "retained.lock"
+    replacement = b"fixture replacement"
+    sync = os.fsync
+
+    def replace_when_syncing_locked_authority(fd):
+        sync(fd)
+        if retained.exists() or not lock.exists() or not os.path.samestat(os.fstat(fd), authority.stat()):
+            return
+        with lock.open("r+b") as witness:
+            try:
+                flock(witness, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                lock.rename(retained)
+                lock.write_bytes(replacement)
+                lock.chmod(0o600)
+
+    monkeypatch.setattr(os, "fsync", replace_when_syncing_locked_authority)
+    assert invoke("provision") == 1
+    assert lock.read_bytes() == replacement
+    assert retained.read_bytes() == b"v1 ready\n"
+    assert not capsys.readouterr().out
 
 
 def test_sleep_publishes_bounded_generation_receipt_and_disable_sets_veto(bound_cli, capsys):
