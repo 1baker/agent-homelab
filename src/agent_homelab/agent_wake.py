@@ -13,6 +13,7 @@ from typing import NamedTuple
 
 REASONS = ("turn", "handoff", "pro", "helper", "waiter")
 FRESH_SECONDS = 300
+WAKE_RECORD_BYTES = 4096
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 1
 BUSY_INPUT_FIELDS = {
@@ -117,6 +118,26 @@ def _valid(state):
     )
 
 
+def fresh_snapshot(now, state):
+    """Check the shared C1 schema and inclusive freshness boundary."""
+    return _nonnegative(now) and _valid(state) and 0 <= now - state["at"] <= FRESH_SECONDS
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate wake record fields")
+    return fields
+
+
+def read_wake_record(stream):
+    """Decode one bounded JSON record from an already-open binary stream."""
+    payload = stream.read(WAKE_RECORD_BYTES + 1)
+    if len(payload) > WAKE_RECORD_BYTES:
+        raise ValueError("wake record exceeds size limit")
+    return json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields)
+
+
 def inspect_bastion_veto(*, now, read_entries, pc_reachable=False, pc_state=None):
     """Read all authoritative veto entries for this decision.
 
@@ -151,8 +172,7 @@ def inspect_bastion_veto(*, now, read_entries, pc_reachable=False, pc_state=None
     stale = (
         pc_reachable is True
         and now - marker["at"] > 12 * 3600
-        and _valid(pc_state)
-        and 0 <= now - pc_state["at"] <= FRESH_SECONDS
+        and fresh_snapshot(now, pc_state)
     )
     return BastionVeto((disabled, True, lock_present), stale)
 
@@ -198,13 +218,7 @@ def keep_awake(observations, set_thread_execution_state):
                 now, state, marker = reply.result()
             except StopIteration:
                 return
-            want = (
-                _nonnegative(now)
-                and marker is False
-                and _valid(state)
-                and 0 <= now - state["at"] <= FRESH_SECONDS
-                and state["busy"]
-            )
+            want = marker is False and fresh_snapshot(now, state) and state["busy"]
             if want:
                 expires = started + (FRESH_SECONDS + 1 - (now - state["at"]))
                 if signal_at is None or state["at"] > signal_at:
