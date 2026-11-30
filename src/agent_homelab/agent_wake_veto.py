@@ -156,7 +156,7 @@ def _sync_lock_state(fd, state):
     os.fsync(fd)
 
 
-def _write_entry(parent, name, payload, *, mode=0o600):
+def _write_entry(parent, name, payload, *, mode=0o600, replace=True):
     temporary = f".{name}.{token_hex(8)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     fd = os.open(temporary, flags, 0o600, dir_fd=parent)
@@ -168,9 +168,16 @@ def _write_entry(parent, name, payload, *, mode=0o600):
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+        if replace:
+            os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+        else:
+            os.link(temporary, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+            os.unlink(temporary, dir_fd=parent)
     except OSError:
-        os.unlink(temporary, dir_fd=parent)
+        try:
+            os.unlink(temporary, dir_fd=parent)
+        except FileNotFoundError:
+            pass
         raise
     os.fsync(parent)
 

@@ -6,6 +6,7 @@ from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
 from pathlib import Path
 from stat import S_IMODE
+from tempfile import TemporaryFile
 
 import pytest
 
@@ -30,8 +31,19 @@ def bound_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_wake_bastion_reader, "BINDING_PATH", manifest)
     monkeypatch.setattr(agent_wake_bastion_reader, "REVIEWED_BINDING_SHA256", json.loads(renderer.manifest)["sha256"])
 
-    def invoke(*args):
+    def invoke(*args, proof=None):
         monkeypatch.setattr(sys, "argv", ["agent-wake-veto", *args])
+        if proof is not None:
+            with TemporaryFile() as input_file, monkeypatch.context() as patch:
+                input_file.write(proof)
+                input_file.seek(0)
+                patch.setattr(sys, "stdin", input_file)
+                return agent_wake_veto_cli.main()
+        if args == ("sleep-clear",):
+            # Exercise the internal consumer with an already staged fixture.
+            with monkeypatch.context() as patch:
+                patch.setattr(agent_wake_veto_cli, "_read_proof_input", lambda: None)
+                return agent_wake_veto_cli.main()
         return agent_wake_veto_cli.main()
 
     return invoke, home, manifest
@@ -47,6 +59,145 @@ def _record_input_proof(authority, publication=None, observed_at=None):
     path.write_bytes((json.dumps(proof, separators=(",", ":")) + "\n").encode("ascii"))
     path.chmod(0o600)
     return path
+
+
+@pytest.fixture
+def prepared_input(bound_cli, capsys, monkeypatch):
+    invoke, home, _ = bound_cli
+    monkeypatch.setattr(agent_wake_veto_cli, "time_ns", lambda: 110_000_000_000)
+    assert invoke("provision") == 0
+    assert invoke("sleep-publish") == 0
+    authority = home / ".local/state/agent-wake"
+    marker = authority / "sleep-intended"
+    publication = json.loads(marker.read_bytes())
+    proof = {"publication": publication, "captured_at": 110}
+    payload = (json.dumps(proof, separators=(",", ":")) + "\n").encode("ascii")
+    capsys.readouterr()
+    return invoke, authority, marker, payload
+
+
+def test_fixed_clear_receives_exact_proof_under_the_authority_lock(prepared_input, capsys, monkeypatch):
+    invoke, authority, marker, proof = prepared_input
+    receipt = authority / "sleep-next-input.json"
+    write = agent_wake_veto_cli.write_bastion_veto
+
+    def confirm_receipt_before_clear(*args, **kwargs):
+        assert receipt.read_bytes() == proof
+        assert S_IMODE(receipt.stat().st_mode) == 0o600
+        fd = os.open(authority, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                flock(fd, LOCK_EX | LOCK_NB)
+        finally:
+            os.close(fd)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(agent_wake_veto_cli, "write_bastion_veto", confirm_receipt_before_clear)
+    assert invoke("sleep-clear", proof=proof) == 0
+    assert capsys.readouterr().out == "cleared\n"
+    assert not marker.exists()
+    assert not receipt.exists()
+    assert not (authority / "sleep-publication.json").exists()
+    assert invoke("sleep-clear", proof=proof) != 0
+    assert not receipt.exists()
+
+
+@pytest.mark.parametrize("kind", ["empty", "oversize", "extra-line", "old", "other-generation", "future"])
+def test_fixed_clear_rejects_invalid_or_noncurrent_input(prepared_input, capsys, kind):
+    invoke, authority, marker, proof = prepared_input
+    marker_before = marker.read_bytes()
+    attempts = {
+        "empty": b"",
+        "oversize": b"x" * (agent_wake_veto_cli.WAKE_RECORD_BYTES + 1),
+        "extra-line": proof + b"\n",
+        "old": proof.replace(b'"at":110', b'"at":1').replace(b'"captured_at":110', b'"captured_at":2'),
+        "other-generation": proof.replace(json.loads(marker_before)["generation"].encode(), b"0" * 32),
+        "future": proof.replace(b'"captured_at":110', b'"captured_at":111'),
+    }
+    assert invoke("sleep-clear", proof=attempts[kind]) == 1
+    assert marker.read_bytes() == marker_before
+    assert not (authority / "sleep-next-input.json").exists()
+    assert not capsys.readouterr().out
+
+
+def test_fixed_clear_rejects_expired_proof_of_the_current_generation(prepared_input, capsys, monkeypatch):
+    invoke, authority, marker, proof = prepared_input
+    monkeypatch.setattr(agent_wake_veto_cli, "time_ns", lambda: 411_000_000_000)
+
+    assert invoke("sleep-clear", proof=proof) == 1
+    assert marker.exists()
+    assert not (authority / "sleep-next-input.json").exists()
+    assert not capsys.readouterr().out
+
+
+def test_fixed_clear_does_not_stage_input_during_existing_pending_transition(prepared_input, capsys):
+    invoke, authority, marker, proof = prepared_input
+    pending = authority / "veto.pending"
+    pending.write_bytes(b"fixture pending state\n")
+
+    assert invoke("sleep-clear", proof=proof) == 1
+    assert pending.read_bytes() == b"fixture pending state\n"
+    assert marker.exists()
+    assert not (authority / "sleep-next-input.json").exists()
+    assert not capsys.readouterr().out
+
+
+def test_fixed_clear_does_not_replay_durable_proof_after_prejournal_failure(prepared_input, capsys, monkeypatch):
+    invoke, authority, marker, proof = prepared_input
+    receipt = authority / "sleep-next-input.json"
+
+    def failed_writer(*args, **kwargs):
+        raise OSError("fixture interruption before journal creation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_wake_veto_cli, "write_bastion_veto", failed_writer)
+        assert invoke("sleep-clear", proof=proof) == 1
+
+    assert receipt.read_bytes() == proof
+    stored = receipt.stat()
+    assert marker.exists()
+    assert not (authority / "veto.pending").exists()
+    assert invoke("sleep-clear", proof=proof) == 1
+    assert os.path.samestat(stored, receipt.stat())
+    assert receipt.read_bytes() == proof
+    assert marker.exists()
+    assert not capsys.readouterr().out
+
+
+def test_fixed_clear_never_replaces_proof_that_appears_before_publication(prepared_input, capsys, monkeypatch):
+    invoke, authority, marker, proof = prepared_input
+    receipt = authority / "sleep-next-input.json"
+    existing = b"prior uncertainty\n"
+    write = agent_wake_veto_cli._write_entry
+
+    def competing_write(parent, name, payload, **kwargs):
+        if name == "sleep-next-input.json":
+            with receipt.open("xb") as saved:
+                saved.write(existing)
+            receipt.chmod(0o600)
+        return write(parent, name, payload, **kwargs)
+
+    monkeypatch.setattr(agent_wake_veto_cli, "_write_entry", competing_write)
+    assert invoke("sleep-clear", proof=proof) == 1
+    assert receipt.read_bytes() == existing
+    assert marker.exists()
+    assert not capsys.readouterr().out
+
+
+def test_fixed_clear_refuses_a_stalled_proof_stream(prepared_input, capsys, monkeypatch):
+    _, authority, marker, _ = prepared_input
+    inbound, producer = os.pipe()
+    try:
+        with os.fdopen(inbound, "rb") as source:
+            monkeypatch.setattr(sys, "stdin", source)
+            monkeypatch.setattr(sys, "argv", ["agent-wake-veto", "sleep-clear"])
+            monkeypatch.setattr(agent_wake_veto_cli, "PROOF_INPUT_SECONDS", 0.01)
+            assert agent_wake_veto_cli.main() == 1
+    finally:
+        os.close(producer)
+    assert marker.exists()
+    assert not (authority / "sleep-next-input.json").exists()
+    assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize("role", ["sleep-publish", "sleep-clear"])

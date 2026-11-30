@@ -7,7 +7,8 @@ import stat
 import sys
 from contextlib import ExitStack, contextmanager
 from fcntl import LOCK_EX, LOCK_NB, flock
-from time import time_ns
+from select import select
+from time import monotonic, time_ns
 from uuid import uuid4
 
 from .agent_wake import FRESH_SECONDS, WAKE_RECORD_BYTES
@@ -30,6 +31,7 @@ from .agent_wake_veto import (
 ROLES = frozenset({"provision", "sleep-publish", "disable", "sleep-clear", "recover"})
 PUBLICATION_RECEIPT = "sleep-publication.json"
 NEXT_INPUT_RECEIPT = "sleep-next-input.json"
+PROOF_INPUT_SECONDS = 2
 
 
 def _directory(stack, parent, name, *, private=False):
@@ -122,6 +124,35 @@ def _receipt_bytes(record):
     return (json.dumps(record, separators=(",", ":")) + "\n").encode("ascii")
 
 
+def _decode_receipt(payload):
+    try:
+        receipt = json.loads(payload)
+    except RecursionError as error:
+        raise ValueError("invalid sleep receipt nesting") from error
+    if type(receipt) is not dict or _receipt_bytes(receipt) != payload:
+        raise ValueError("invalid or changed sleep receipt")
+    return receipt
+
+
+def _read_proof_input():
+    """Read one complete, bounded proof. A partial stream never reaches the writer."""
+    fd = sys.stdin.fileno()
+    deadline = monotonic() + PROOF_INPUT_SECONDS
+    payload = bytearray()
+    while True:
+        remaining = deadline - monotonic()
+        if remaining <= 0 or not select([fd], [], [], remaining)[0]:
+            raise TimeoutError("Windows input proof timed out")
+        chunk = os.read(fd, WAKE_RECORD_BYTES + 1 - len(payload))
+        if not chunk:
+            if monotonic() >= deadline:
+                raise TimeoutError("Windows input proof timed out")
+            return bytes(payload)
+        payload.extend(chunk)
+        if len(payload) > WAKE_RECORD_BYTES:
+            raise ValueError("Windows input proof exceeds size limit")
+
+
 def _read_receipt(authority, name, *, missing_ok=False):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
@@ -143,12 +174,7 @@ def _read_receipt(authority, name, *, missing_ok=False):
         payload = stream.read(WAKE_RECORD_BYTES + 1)
         if len(payload) != original.st_size:
             raise ValueError("sleep receipt changed while reading")
-        try:
-            receipt = json.loads(payload)
-        except RecursionError as error:
-            raise ValueError("invalid sleep receipt nesting") from error
-        if type(receipt) is not dict or _receipt_bytes(receipt) != payload:
-            raise ValueError("invalid or changed sleep receipt")
+        receipt = _decode_receipt(payload)
         _check_receipt(authority, name, original)
         return receipt, original
 
@@ -171,7 +197,7 @@ def _fresh_capture(receipt, now):
     return _valid_capture(receipt) and 0 <= now - receipt["captured_at"] <= FRESH_SECONDS
 
 
-def _receipt_operation(home, role):
+def _receipt_operation(home, role, *, proof=None):
     with _receipt_authority(home) as (authority, identity, check_directory):
         now = time_ns() // 1_000_000_000
         if role == "sleep-publish":
@@ -191,7 +217,19 @@ def _receipt_operation(home, role):
         if not _valid_publication(publication) or publication["at"] > now:
             raise ValueError("invalid sleep publication receipt")
 
+        if proof is not None:
+            supplied = _decode_receipt(proof)
+            if not _fresh_capture(supplied, now) or supplied["publication"] != publication:
+                raise ValueError("submitted input proof does not qualify for clearance")
+            check_directory()
+            _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
+            _require_no_pending(authority)
+            # An existing proof is evidence of an earlier attempt, even if its bytes match.
+            _write_entry(authority, NEXT_INPUT_RECEIPT, proof, replace=False)
+
         capture, capture_identity = _read_receipt(authority, NEXT_INPUT_RECEIPT)
+        if proof is not None and capture != supplied:
+            raise ValueError("staged input proof changed")
         check_directory()
         _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
         _check_receipt(authority, NEXT_INPUT_RECEIPT, capture_identity)
@@ -225,6 +263,8 @@ def main():
         elif role == "disable":
             write_bastion_veto(home, disabled=True)
             receipt = "disabled"
+        elif role == "sleep-clear":
+            receipt = _receipt_operation(home, role, proof=_read_proof_input())
         else:
             receipt = _receipt_operation(home, role)
         print(receipt, flush=True)
