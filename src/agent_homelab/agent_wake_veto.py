@@ -106,16 +106,26 @@ def _config_directory(stack, root):
     return _owned_directory(stack, "agent-wake", config)
 
 
-def read_bastion_entries(home, *, writer_protocol_verified=False):
+def _check_authority_identity(authority, expected_authority):
+    if expected_authority is None:
+        return
+    info = os.fstat(authority)
+    if (info.st_dev, info.st_ino) != expected_authority:
+        raise PermissionError("bastion veto authority directory changed")
+
+
+def read_bastion_entries(home, *, writer_protocol_verified=False, expected_authority=None):
     """Read all three entries under one shared lock once the writers qualify.
 
     Every writer uses this stable lock inode exclusively. A pending entry
     makes the observation incomplete even when the lock record reads ready.
+    A supplied (device, inode) must match the opened authority directory.
     """
     if writer_protocol_verified is not True:
         raise PermissionError("bastion veto writer protocol is unqualified")
     with ExitStack() as stack:
         root, state, state_wake = _authority_directories(stack, home)
+        _check_authority_identity(state_wake, expected_authority)
         _, original_lock = _lock_ready(stack, state_wake)
         config_wake = _config_directory(stack, root)
         maintenance = _owned_directory(stack, "maintenance", state)
@@ -268,13 +278,14 @@ def _apply_image(parent, name, image):
             _write_entry(parent, name, bytes.fromhex(encoded), mode=mode)
 
 
-def write_bastion_veto(home, *, disabled=None, sleep_intended=None, clear_generation=None):
+def write_bastion_veto(home, *, disabled=None, sleep_intended=None, clear_generation=None, expected_authority=None):
     """Durably update DISABLE and/or the intentional-sleep marker as one transition.
 
     The caller provides the qualified bastion home with a seeded ready lock.
     Changes of either entry are optional. A clear requires the exact marker
     generation. Pending stays in place until the entries and the ready record
     are durable. An incomplete transition needs operator recovery before reuse.
+    A supplied (device, inode) must match the opened authority directory.
     """
     if disabled is not None and type(disabled) is not bool:
         raise ValueError("disabled must be a boolean")
@@ -295,6 +306,7 @@ def write_bastion_veto(home, *, disabled=None, sleep_intended=None, clear_genera
 
     with ExitStack() as stack:
         root, _, authority = _authority_directories(stack, home)
+        _check_authority_identity(authority, expected_authority)
         lock_fd, original_lock = _lock_ready(stack, authority, exclusive=True)
         config = _config_directory(stack, root) if disabled is not None else None
         if clear_generation is not None:

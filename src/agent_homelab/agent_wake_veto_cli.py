@@ -2,27 +2,34 @@
 
 import json
 import os
+import re
 import stat
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from fcntl import LOCK_EX, LOCK_NB, flock
 from time import time_ns
 from uuid import uuid4
 
+from .agent_wake import FRESH_SECONDS, WAKE_RECORD_BYTES
 from .agent_wake_bastion_reader import _qualified_home
 from .agent_wake_veto import (
     VETO_LOCK,
     VETO_PENDING,
     VETO_READY,
+    _authority_directories,
     _check_lock,
+    _clear_entry,
     _lock_ready,
     _owned_directory,
     _sync_lock_state,
+    _valid_marker,
+    _write_entry,
     write_bastion_veto,
 )
 
 ROLES = frozenset({"provision", "sleep-publish", "disable", "sleep-clear", "recover"})
-DEFERRED = frozenset({"sleep-clear", "recover"})
+PUBLICATION_RECEIPT = "sleep-publication.json"
+NEXT_INPUT_RECEIPT = "sleep-next-input.json"
 
 
 def _directory(stack, parent, name, *, private=False):
@@ -75,13 +82,138 @@ def _provision(home):
         _check_lock(authority, identity)
 
 
+@contextmanager
+def _receipt_authority(home):
+    with ExitStack() as stack:
+        _, state, authority = _authority_directories(stack, home)
+        original = os.fstat(authority)
+        if stat.S_IMODE(original.st_mode) != 0o700:
+            raise PermissionError("untrusted sleep receipt directory")
+        # The directory lock serializes the receipt protocol. The writer
+        # continues to own its separate veto.lock transaction.
+        flock(authority, LOCK_EX | LOCK_NB)
+
+        def check():
+            current = os.stat("agent-wake", dir_fd=state, follow_symlinks=False)
+            if (
+                not os.path.samestat(original, current)
+                or current.st_uid != os.geteuid()
+                or stat.S_IMODE(current.st_mode) != 0o700
+            ):
+                raise PermissionError("sleep receipt directory changed")
+
+        check()
+        yield authority, (original.st_dev, original.st_ino), check
+        check()
+
+
+def _check_receipt(authority, name, expected):
+    try:
+        current = os.stat(name, dir_fd=authority, follow_symlinks=False)
+    except FileNotFoundError:
+        if expected is None:
+            return
+        raise
+    if expected is None or not os.path.samestat(expected, current) or expected.st_ctime_ns != current.st_ctime_ns:
+        raise PermissionError("sleep receipt instance changed")
+
+
+def _receipt_bytes(record):
+    return (json.dumps(record, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _read_receipt(authority, name, *, missing_ok=False):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(name, flags, dir_fd=authority)
+    except FileNotFoundError:
+        if missing_ok:
+            return None, None
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        original = os.fstat(fd)
+        if (
+            not stat.S_ISREG(original.st_mode)
+            or original.st_uid != os.geteuid()
+            or original.st_nlink != 1
+            or stat.S_IMODE(original.st_mode) != 0o600
+            or original.st_size > WAKE_RECORD_BYTES
+        ):
+            raise PermissionError("untrusted sleep receipt")
+        payload = stream.read(WAKE_RECORD_BYTES + 1)
+        if len(payload) != original.st_size:
+            raise ValueError("sleep receipt changed while reading")
+        try:
+            receipt = json.loads(payload)
+        except RecursionError as error:
+            raise ValueError("invalid sleep receipt nesting") from error
+        if type(receipt) is not dict or _receipt_bytes(receipt) != payload:
+            raise ValueError("invalid or changed sleep receipt")
+        _check_receipt(authority, name, original)
+        return receipt, original
+
+
+def _valid_publication(receipt):
+    return _valid_marker(receipt) and re.fullmatch(r"[0-9a-f]{32}", receipt["generation"]) is not None
+
+
+def _valid_capture(receipt):
+    return (
+        type(receipt) is dict
+        and set(receipt) == {"publication", "captured_at"}
+        and _valid_publication(receipt["publication"])
+        and type(receipt["captured_at"]) is int
+        and receipt["captured_at"] >= receipt["publication"]["at"]
+    )
+
+
+def _fresh_capture(receipt, now):
+    return _valid_capture(receipt) and 0 <= now - receipt["captured_at"] <= FRESH_SECONDS
+
+
+def _receipt_operation(home, role):
+    with _receipt_authority(home) as (authority, identity, check_directory):
+        now = time_ns() // 1_000_000_000
+        if role == "sleep-publish":
+            prior, prior_identity = _read_receipt(authority, PUBLICATION_RECEIPT, missing_ok=True)
+            if prior is not None and not _valid_publication(prior):
+                raise ValueError("invalid prior sleep publication receipt")
+            publication = {"generation": uuid4().hex, "at": now}
+            check_directory()
+            write_bastion_veto(home, sleep_intended=publication, expected_authority=identity)
+            check_directory()
+            _check_receipt(authority, PUBLICATION_RECEIPT, prior_identity)
+            receipt = _receipt_bytes(publication)
+            _write_entry(authority, PUBLICATION_RECEIPT, receipt)
+            return receipt.decode("ascii").rstrip("\n")
+
+        publication, publication_identity = _read_receipt(authority, PUBLICATION_RECEIPT)
+        if not _valid_publication(publication) or publication["at"] > now:
+            raise ValueError("invalid sleep publication receipt")
+
+        capture, capture_identity = _read_receipt(authority, NEXT_INPUT_RECEIPT)
+        check_directory()
+        _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
+        _check_receipt(authority, NEXT_INPUT_RECEIPT, capture_identity)
+        if not _fresh_capture(capture, time_ns() // 1_000_000_000) or capture["publication"] != publication:
+            raise ValueError("input capture does not qualify for clearance")
+        write_bastion_veto(home, clear_generation=publication["generation"], expected_authority=identity)
+        check_directory()
+        _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
+        _check_receipt(authority, NEXT_INPUT_RECEIPT, capture_identity)
+        _clear_entry(authority, NEXT_INPUT_RECEIPT)
+        _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
+        _clear_entry(authority, PUBLICATION_RECEIPT)
+        return "cleared"
+
+
 def main():
     args = sys.argv[1:]
     if len(args) != 1 or args[0] not in ROLES:
         print("invalid veto role", file=sys.stderr)
         return 2
     role = args[0]
-    if role in DEFERRED:
+    if role == "recover":
         print("veto role held", file=sys.stderr)
         return 1
 
@@ -90,13 +222,11 @@ def main():
         if role == "provision":
             _provision(home)
             receipt = "provisioned"
-        elif role == "sleep-publish":
-            marker = {"generation": uuid4().hex, "at": time_ns() // 1_000_000_000}
-            write_bastion_veto(home, sleep_intended=marker)
-            receipt = json.dumps(marker, separators=(",", ":"))
-        else:
+        elif role == "disable":
             write_bastion_veto(home, disabled=True)
             receipt = "disabled"
+        else:
+            receipt = _receipt_operation(home, role)
         print(receipt, flush=True)
     except (OSError, ValueError):
         print("veto operation unconfirmed", file=sys.stderr)
