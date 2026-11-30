@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
@@ -34,6 +35,74 @@ def bound_cli(tmp_path, monkeypatch):
         return agent_wake_veto_cli.main()
 
     return invoke, home, manifest
+
+
+def _record_input_proof(authority, publication=None, observed_at=None):
+    if publication is None:
+        publication = json.loads((authority / "sleep-publication.json").read_bytes())
+    if observed_at is None:
+        observed_at = publication["at"]
+    proof = {"publication": publication, "captured_at": observed_at}
+    path = authority / "sleep-next-input.json"
+    path.write_bytes((json.dumps(proof, separators=(",", ":")) + "\n").encode("ascii"))
+    path.chmod(0o600)
+    return path
+
+
+@pytest.mark.parametrize("role", ["sleep-publish", "sleep-clear"])
+def test_writer_refuses_replaced_receipt_authority(bound_cli, capsys, monkeypatch, role):
+    invoke, home, _ = bound_cli
+    assert invoke("provision") == 0
+    assert invoke("sleep-publish") == 0
+    authority = home / ".local/state/agent-wake"
+    _record_input_proof(authority)
+    retained = authority.with_name("retained-authority")
+    original = {entry.name: entry.read_bytes() for entry in authority.iterdir()}
+    write = agent_wake_veto_cli.write_bastion_veto
+
+    def write_after_authority_swap(*args, **kwargs):
+        authority.rename(retained)
+        shutil.copytree(retained, authority)
+        write(*args, **kwargs)
+
+    monkeypatch.setattr(agent_wake_veto_cli, "write_bastion_veto", write_after_authority_swap)
+    capsys.readouterr()
+    assert invoke(role) == 1
+    for directory in (authority, retained):
+        assert {entry.name: entry.read_bytes() for entry in directory.iterdir()} == original
+    assert not capsys.readouterr().out
+
+
+def test_reader_requires_exact_authority_when_supplied(bound_cli):
+    invoke, home, _ = bound_cli
+    assert invoke("provision") == 0
+    assert invoke("sleep-publish") == 0
+    authority = home / ".local/state/agent-wake"
+    info = authority.stat()
+    identity = (info.st_dev, info.st_ino)
+    expected = json.loads((authority / "sleep-intended").read_bytes())
+    read = agent_wake_veto.read_bastion_entries
+    assert read(home, writer_protocol_verified=True, expected_authority=identity)["sleep_intended"] == expected
+
+    retained = authority.with_name("retained-authority")
+    authority.rename(retained)
+    shutil.copytree(retained, authority)
+    with pytest.raises(PermissionError, match="authority directory changed"):
+        read(home, writer_protocol_verified=True, expected_authority=identity)
+
+
+def test_old_capture_role_cannot_authorize_newer_publication(bound_cli, capsys):
+    invoke, home, _ = bound_cli
+    assert invoke("provision") == 0
+    assert invoke("sleep-publish") == 0
+    assert invoke("sleep-publish") == 0
+    authority = home / ".local/state/agent-wake"
+    capsys.readouterr()
+    assert invoke("capture-next-input") == 2
+    assert not (authority / "sleep-next-input.json").exists()
+    assert invoke("sleep-clear") == 1
+    assert (authority / "sleep-intended").exists()
+    assert not capsys.readouterr().out
 
 
 def test_provision_is_idempotent_and_retains_one_stable_lock(bound_cli, capsys):
@@ -124,27 +193,36 @@ def test_successful_publication_needs_fresh_input_capture_to_clear(bound_cli, ca
     assert marker.exists()
 
     clock[0] += 60 * 60 * 14  # The publication can span a long deliberate sleep.
-    assert invoke("capture-next-input") == 0
+    _record_input_proof(authority, observed_at=clock[0])
     assert json.loads(captured.read_bytes())["publication"] == json.loads(publication.read_bytes())
     assert S_IMODE(captured.stat().st_mode) == 0o600
+    consumed_proof = captured.read_bytes()
     capsys.readouterr()
     assert invoke("sleep-clear") == 0
     assert capsys.readouterr().out == "cleared\n"
     assert not marker.exists()
     assert not publication.exists()
     assert not captured.exists()
+    captured.write_bytes(consumed_proof)
+    captured.chmod(0o600)
     assert invoke("sleep-clear") == 1
+    assert captured.read_bytes() == consumed_proof
 
 
-def test_older_capture_cannot_clear_newer_publication(bound_cli, capsys):
+def test_delayed_first_input_proof_cannot_clear_newer_publication(bound_cli, capsys, monkeypatch):
     invoke, home, _ = bound_cli
+    clock = [100]
+    monkeypatch.setattr(agent_wake_veto_cli, "time_ns", lambda: clock[0] * 1_000_000_000)
     assert invoke("provision") == 0
     assert invoke("sleep-publish") == 0
-    assert invoke("capture-next-input") == 0
     authority = home / ".local/state/agent-wake"
-    captured = authority / "sleep-next-input.json"
-    first_event = captured.read_bytes()
+    first_publication = json.loads((authority / "sleep-publication.json").read_bytes())
+    observed_at = 110
+    clock[0] = 120
     assert invoke("sleep-publish") == 0
+    assert not (authority / "sleep-next-input.json").exists()
+    captured = _record_input_proof(authority, first_publication, observed_at)
+    first_event = captured.read_bytes()
     marker = authority / "sleep-intended"
     newer_publication = marker.read_bytes()
     assert json.loads(first_event)["publication"]["generation"] != json.loads(newer_publication)["generation"]
@@ -153,7 +231,7 @@ def test_older_capture_cannot_clear_newer_publication(bound_cli, capsys):
     assert marker.read_bytes() == newer_publication
     assert captured.read_bytes() == first_event
     assert not capsys.readouterr().out
-    assert invoke("capture-next-input") == 0
+    _record_input_proof(authority, observed_at=clock[0])
     assert invoke("sleep-clear") == 0
 
 
@@ -165,15 +243,13 @@ def test_future_or_expired_capture_refuses_without_refresh(bound_cli, capsys, mo
     assert invoke("provision") == 0
     assert invoke("sleep-publish") == 0
     clock[0] = 110
-    assert invoke("capture-next-input") == 0
     authority = home / ".local/state/agent-wake"
-    captured = authority / "sleep-next-input.json"
+    captured = _record_input_proof(authority, observed_at=clock[0])
     original = captured.read_bytes()
     clock[0] += age
     capsys.readouterr()
     assert invoke("sleep-clear") == 1
     assert (authority / "sleep-intended").exists()
-    assert invoke("capture-next-input") == 1
     assert captured.read_bytes() == original
     assert not capsys.readouterr().out
 
@@ -182,9 +258,8 @@ def test_corrupt_or_untrusted_receipt_keeps_marker(bound_cli, capsys):
     invoke, home, _ = bound_cli
     assert invoke("provision") == 0
     assert invoke("sleep-publish") == 0
-    assert invoke("capture-next-input") == 0
     authority = home / ".local/state/agent-wake"
-    captured = authority / "sleep-next-input.json"
+    captured = _record_input_proof(authority)
     original = captured.read_bytes()
     capsys.readouterr()
     captured.chmod(0o644)
@@ -202,8 +277,8 @@ def test_existing_writer_cas_refuses_even_when_both_receipts_match(bound_cli, ca
     invoke, home, _ = bound_cli
     assert invoke("provision") == 0
     assert invoke("sleep-publish") == 0
-    assert invoke("capture-next-input") == 0
     authority = home / ".local/state/agent-wake"
+    _record_input_proof(authority)
     newer = {"generation": "fixture-external-writer", "at": 1}
     agent_wake_veto.write_bastion_veto(home, sleep_intended=newer)
     capsys.readouterr()
@@ -225,7 +300,7 @@ def test_receipt_operations_refuse_contended_authority(bound_cli, capsys):
     fd = os.open(authority, os.O_RDONLY | os.O_DIRECTORY)
     try:
         flock(fd, LOCK_EX | LOCK_NB)
-        for role in ("sleep-publish", "capture-next-input", "sleep-clear"):
+        for role in ("sleep-publish", "sleep-clear"):
             assert invoke(role) == 1
     finally:
         os.close(fd)
@@ -239,10 +314,9 @@ def test_uncertain_clear_keeps_receipts_after_possible_effect(bound_cli, capsys,
     invoke, home, _ = bound_cli
     assert invoke("provision") == 0
     assert invoke("sleep-publish") == 0
-    assert invoke("capture-next-input") == 0
     authority = home / ".local/state/agent-wake"
     publication = authority / "sleep-publication.json"
-    capture = authority / "sleep-next-input.json"
+    capture = _record_input_proof(authority)
     original = publication.read_bytes(), capture.read_bytes()
     write = agent_wake_veto_cli.write_bastion_veto
 
@@ -279,9 +353,8 @@ def test_clear_retains_receipt_replaced_during_writer_effect(bound_cli, capsys, 
     invoke, home, _ = bound_cli
     assert invoke("provision") == 0
     assert invoke("sleep-publish") == 0
-    assert invoke("capture-next-input") == 0
     authority = home / ".local/state/agent-wake"
-    capture = authority / "sleep-next-input.json"
+    capture = _record_input_proof(authority)
     publication = authority / "sleep-publication.json"
     replacement = authority / "fixture-replacement"
     replacement.write_bytes(capture.read_bytes())

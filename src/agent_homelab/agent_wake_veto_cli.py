@@ -24,11 +24,10 @@ from .agent_wake_veto import (
     _sync_lock_state,
     _valid_marker,
     _write_entry,
-    read_bastion_entries,
     write_bastion_veto,
 )
 
-ROLES = frozenset({"provision", "sleep-publish", "capture-next-input", "disable", "sleep-clear", "recover"})
+ROLES = frozenset({"provision", "sleep-publish", "disable", "sleep-clear", "recover"})
 PUBLICATION_RECEIPT = "sleep-publication.json"
 NEXT_INPUT_RECEIPT = "sleep-next-input.json"
 
@@ -104,7 +103,7 @@ def _receipt_authority(home):
                 raise PermissionError("sleep receipt directory changed")
 
         check()
-        yield authority, check
+        yield authority, (original.st_dev, original.st_ino), check
         check()
 
 
@@ -173,7 +172,7 @@ def _fresh_capture(receipt, now):
 
 
 def _receipt_operation(home, role):
-    with _receipt_authority(home) as (authority, check_directory):
+    with _receipt_authority(home) as (authority, identity, check_directory):
         now = time_ns() // 1_000_000_000
         if role == "sleep-publish":
             prior, prior_identity = _read_receipt(authority, PUBLICATION_RECEIPT, missing_ok=True)
@@ -181,7 +180,7 @@ def _receipt_operation(home, role):
                 raise ValueError("invalid prior sleep publication receipt")
             publication = {"generation": uuid4().hex, "at": now}
             check_directory()
-            write_bastion_veto(home, sleep_intended=publication)
+            write_bastion_veto(home, sleep_intended=publication, expected_authority=identity)
             check_directory()
             _check_receipt(authority, PUBLICATION_RECEIPT, prior_identity)
             receipt = _receipt_bytes(publication)
@@ -191,24 +190,6 @@ def _receipt_operation(home, role):
         publication, publication_identity = _read_receipt(authority, PUBLICATION_RECEIPT)
         if not _valid_publication(publication) or publication["at"] > now:
             raise ValueError("invalid sleep publication receipt")
-        if role == "capture-next-input":
-            current = read_bastion_entries(home, writer_protocol_verified=True)["sleep_intended"]
-            if current != publication:
-                raise ValueError("captured input has no matching publication")
-            prior, prior_identity = _read_receipt(authority, NEXT_INPUT_RECEIPT, missing_ok=True)
-            if prior is not None:
-                if not _valid_capture(prior):
-                    raise ValueError("invalid prior input capture")
-                if prior["publication"] == publication:
-                    if not _fresh_capture(prior, now):
-                        raise ValueError("input capture is stale")
-                    return "captured"
-            check_directory()
-            _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
-            _check_receipt(authority, NEXT_INPUT_RECEIPT, prior_identity)
-            capture = {"publication": publication, "captured_at": now}
-            _write_entry(authority, NEXT_INPUT_RECEIPT, _receipt_bytes(capture))
-            return "captured"
 
         capture, capture_identity = _read_receipt(authority, NEXT_INPUT_RECEIPT)
         check_directory()
@@ -216,7 +197,7 @@ def _receipt_operation(home, role):
         _check_receipt(authority, NEXT_INPUT_RECEIPT, capture_identity)
         if not _fresh_capture(capture, time_ns() // 1_000_000_000) or capture["publication"] != publication:
             raise ValueError("input capture does not qualify for clearance")
-        write_bastion_veto(home, clear_generation=publication["generation"])
+        write_bastion_veto(home, clear_generation=publication["generation"], expected_authority=identity)
         check_directory()
         _check_receipt(authority, PUBLICATION_RECEIPT, publication_identity)
         _check_receipt(authority, NEXT_INPUT_RECEIPT, capture_identity)
