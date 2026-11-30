@@ -11,6 +11,7 @@ from secrets import token_hex
 from .agent_wake import WAKE_RECORD_BYTES, read_wake_record
 
 VETO_LOCK = "veto.lock"
+VETO_PENDING = "veto.pending"
 VETO_READY = b"v1 ready\n"
 VETO_CHANGING = b"v1 changing\n"
 
@@ -67,7 +68,11 @@ def _lock_ready(stack, authority, *, exclusive=False):
     flock(fd, (LOCK_EX if exclusive else LOCK_SH) | LOCK_NB)
     if os.read(fd, len(VETO_READY) + 1) != VETO_READY:
         raise ValueError("veto transition is incomplete")
-    return fd, info
+    try:
+        os.stat(VETO_PENDING, dir_fd=authority, follow_symlinks=False)
+    except FileNotFoundError:
+        return fd, info
+    raise ValueError("veto transition is incomplete")
 
 
 def _check_lock(authority, original):
@@ -94,9 +99,8 @@ def _config_directory(stack, root):
 def read_bastion_entries(home, *, writer_protocol_verified=False):
     """Read all three entries under one shared lock once the writers qualify.
 
-    Every writer uses this stable lock inode exclusively. Before mutation, it
-    syncs a changing record on the lock. After the entire transition is durable,
-    it restores and syncs the ready record before releasing the lock.
+    Every writer uses this stable lock inode exclusively. A pending entry
+    makes the observation incomplete even when the lock record reads ready.
     """
     if writer_protocol_verified is not True:
         raise PermissionError("bastion veto writer protocol is unqualified")
@@ -163,7 +167,8 @@ def write_bastion_veto(home, *, disabled=None, sleep_intended=None, clear_genera
 
     The caller provides the qualified bastion home with a seeded ready lock.
     Changes of either entry are optional. A clear requires the exact marker
-    generation. An incomplete transition needs operator recovery before reuse.
+    generation. Pending stays in place until the entries and the ready record
+    are durable. An incomplete transition needs operator recovery before reuse.
     """
     if disabled is not None and type(disabled) is not bool:
         raise ValueError("disabled must be a boolean")
@@ -191,6 +196,7 @@ def write_bastion_veto(home, *, disabled=None, sleep_intended=None, clear_genera
             if not _valid_marker(current_marker) or current_marker["generation"] != clear_generation:
                 raise ValueError("intentional-sleep marker generation mismatch")
         _check_lock(authority, original_lock)
+        _write_entry(authority, VETO_PENDING, b"")
         _sync_lock_state(lock_fd, VETO_CHANGING)
 
         if disabled is True:
@@ -203,9 +209,5 @@ def write_bastion_veto(home, *, disabled=None, sleep_intended=None, clear_genera
             _clear_entry(config, "DISABLE", missing_ok=True)
 
         _check_lock(authority, original_lock)
-        try:
-            _sync_lock_state(lock_fd, VETO_READY)
-        except OSError:
-            # Restore the interruption fence if ready could not be confirmed durable.
-            _sync_lock_state(lock_fd, VETO_CHANGING)
-            raise
+        _sync_lock_state(lock_fd, VETO_READY)
+        _clear_entry(authority, VETO_PENDING)

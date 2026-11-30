@@ -25,6 +25,7 @@ class WakeVetoWriterTests(unittest.TestCase):
         self.lock.chmod(0o600)
         self.disable = self.config / "DISABLE"
         self.marker = self.authority / "sleep-intended"
+        self.pending = self.authority / "veto.pending"
 
     def observe(self):
         return wake.inspect_bastion_veto(
@@ -89,6 +90,7 @@ class WakeVetoWriterTests(unittest.TestCase):
             try:
                 self.assertTrue(reached_middle.wait(timeout=10))
                 self.assertTrue(self.disable.is_file() and self.marker.is_file())
+                self.assertEqual(self.pending.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(self.observe(), wake.UNKNOWN_VETO)
                 with self.assertRaises(BlockingIOError):
                     veto.write_bastion_veto(self.home, disabled=True)
@@ -110,12 +112,16 @@ class WakeVetoWriterTests(unittest.TestCase):
             veto.write_bastion_veto(self.home, disabled=False, sleep_intended={"generation": "sleep-1", "at": 990})
         self.assertTrue(self.disable.is_file() and self.marker.is_file())
         self.assertEqual(self.lock.read_bytes(), b"v1 changing\n")
+        self.assertTrue(self.pending.is_file())
         self.assertEqual(self.observe(), wake.UNKNOWN_VETO)
 
-    def test_both_durability_barriers_precede_ready(self):
+    def test_pending_spans_all_durability_barriers(self):
         lock_inode = self.lock.stat().st_ino
-        directory_inode = self.config.stat().st_ino
-        fsync, replace = os.fsync, os.replace
+        directories = {
+            self.config.stat().st_ino: "config",
+            self.authority.stat().st_ino: "authority",
+        }
+        fsync, replace, unlink = os.fsync, os.replace, os.unlink
         events = []
 
         def record_fsync(fd):
@@ -123,33 +129,146 @@ class WakeVetoWriterTests(unittest.TestCase):
             if inode == lock_inode:
                 events.append(os.pread(fd, 32, 0))
             else:
-                events.append("directory sync" if inode == directory_inode else "file sync")
+                events.append(("sync", directories.get(inode, "file")))
             fsync(fd)
 
         def record_rename(source, target, *, src_dir_fd, dst_dir_fd):
             self.assertEqual(src_dir_fd, dst_dir_fd)
-            self.assertEqual(os.fstat(src_dir_fd).st_ino, directory_inode)
-            events.append(("rename", target))
+            events.append(("rename", directories[os.fstat(dst_dir_fd).st_ino], target))
             replace(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-        with patch("os.fsync", record_fsync), patch("os.replace", record_rename):
+        def record_unlink(name, *, dir_fd):
+            events.append(("unlink", directories[os.fstat(dir_fd).st_ino], name))
+            unlink(name, dir_fd=dir_fd)
+
+        with (
+            patch("os.fsync", record_fsync),
+            patch("os.replace", record_rename),
+            patch("os.unlink", record_unlink),
+        ):
             veto.write_bastion_veto(self.home, disabled=True)
         self.assertEqual(
             events,
-            [b"v1 changing\n", "file sync", ("rename", "DISABLE"), "directory sync", b"v1 ready\n"],
+            [
+                ("sync", "file"),
+                ("rename", "authority", "veto.pending"),
+                ("sync", "authority"),
+                b"v1 changing\n",
+                ("sync", "file"),
+                ("rename", "config", "DISABLE"),
+                ("sync", "config"),
+                b"v1 ready\n",
+                ("unlink", "authority", "veto.pending"),
+                ("sync", "authority"),
+            ],
         )
 
-    def test_failed_ready_sync_restores_changing_before_readers_reenter(self):
-        inode = self.lock.stat().st_ino
+    def test_failed_pending_directory_sync_never_changes_the_veto(self):
+        inode = self.authority.stat().st_ino
         fsync = os.fsync
 
+        def fail_authority_sync(fd):
+            if os.fstat(fd).st_ino == inode:
+                raise OSError("authority sync failed")
+            fsync(fd)
+
+        with patch("os.fsync", fail_authority_sync), self.assertRaisesRegex(OSError, "authority sync failed"):
+            veto.write_bastion_veto(self.home, disabled=True)
+        self.assertFalse(self.disable.exists())
+        self.assertEqual(self.lock.read_bytes(), b"v1 ready\n")
+        self.assertTrue(self.pending.is_file())
+        self.assertEqual(self.observe(), wake.UNKNOWN_VETO)
+
+    def test_terminal_ready_sync_and_recovery_write_failures_stay_unknown(self):
+        self.disable.touch()
+        inode = self.lock.stat().st_ino
+        fsync, pwrite = os.fsync, os.pwrite
+        ready_sync_failed = False
+
         def fail_ready(fd):
+            nonlocal ready_sync_failed
             if os.fstat(fd).st_ino == inode and os.pread(fd, 32, 0) == b"v1 ready\n":
+                ready_sync_failed = True
                 raise OSError("ready sync failed")
             fsync(fd)
 
-        with patch("os.fsync", fail_ready), self.assertRaisesRegex(OSError, "ready sync failed"):
-            veto.write_bastion_veto(self.home, disabled=True)
-        self.assertTrue(self.disable.is_file())
-        self.assertEqual(self.lock.read_bytes(), b"v1 changing\n")
+        def fail_restore(fd, payload, offset):
+            if ready_sync_failed and os.fstat(fd).st_ino == inode and payload == b"v1 changing\n":
+                raise OSError("restoration write failed")
+            return pwrite(fd, payload, offset)
+
+        with (
+            patch("os.fsync", fail_ready),
+            patch("os.pwrite", fail_restore),
+            self.assertRaisesRegex(OSError, "ready sync failed"),
+        ):
+            veto.write_bastion_veto(self.home, disabled=False)
+        self.assertTrue(ready_sync_failed)
+        self.assertFalse(self.disable.exists())
+        self.assertEqual(self.lock.read_bytes(), b"v1 ready\n")
+        self.assertTrue(self.pending.is_file())
         self.assertEqual(self.observe(), wake.UNKNOWN_VETO)
+
+    def test_terminal_interruption_after_ready_write_stays_unknown(self):
+        self.disable.touch()
+        inode = self.lock.stat().st_ino
+        fsync = os.fsync
+
+        def interrupt_ready(fd):
+            if os.fstat(fd).st_ino == inode and os.pread(fd, 32, 0) == b"v1 ready\n":
+                raise KeyboardInterrupt
+            fsync(fd)
+
+        with patch("os.fsync", interrupt_ready), self.assertRaises(KeyboardInterrupt):
+            veto.write_bastion_veto(self.home, disabled=False)
+        self.assertFalse(self.disable.exists())
+        self.assertEqual(self.lock.read_bytes(), b"v1 ready\n")
+        self.assertTrue(self.pending.is_file())
+        self.assertEqual(self.observe(), wake.UNKNOWN_VETO)
+
+    def test_pending_entry_cannot_turn_confirmed_veto_history_into_live_clear(self):
+        self.disable.touch()
+        previous = self.observe()
+        self.assertEqual(previous.flags, (True, False, False))
+        self.pending.touch(mode=0o600)
+        self.disable.unlink()
+
+        self.assertEqual(self.lock.read_bytes(), b"v1 ready\n")
+        self.assertEqual(self.observe(), wake.UNKNOWN_VETO)
+        self.assertEqual(previous.flags, (True, False, False))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            veto.write_bastion_veto(self.home, disabled=True)
+        self.assertTrue(self.pending.is_file())
+        self.assertFalse(self.disable.exists())
+        self.pending.unlink()
+        self.assertEqual(self.observe().flags, (False, False, False))
+
+    def test_pending_removal_failure_keeps_the_current_veto_unknown(self):
+        self.disable.touch()
+        unlink = os.unlink
+
+        def fail_pending_removal(path, **kwargs):
+            if path == "veto.pending":
+                raise OSError("pending removal failed")
+            return unlink(path, **kwargs)
+
+        with patch("os.unlink", fail_pending_removal), self.assertRaisesRegex(OSError, "pending removal failed"):
+            veto.write_bastion_veto(self.home, disabled=False)
+        self.assertFalse(self.disable.exists())
+        self.assertEqual(self.lock.read_bytes(), b"v1 ready\n")
+        self.assertTrue(self.pending.is_file())
+        self.assertEqual(self.observe(), wake.UNKNOWN_VETO)
+
+    def test_pending_removal_sync_failure_exposes_only_durable_state(self):
+        inode = self.authority.stat().st_ino
+        fsync = os.fsync
+
+        def fail_removal_sync(fd):
+            if os.fstat(fd).st_ino == inode and not self.pending.exists():
+                raise OSError("pending removal sync failed")
+            fsync(fd)
+
+        with patch("os.fsync", fail_removal_sync), self.assertRaisesRegex(OSError, "pending removal sync failed"):
+            veto.write_bastion_veto(self.home, disabled=True)
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(self.observe().flags, (True, False, False))
