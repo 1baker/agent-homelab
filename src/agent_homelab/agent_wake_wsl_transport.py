@@ -51,12 +51,12 @@ def _launch_once(argv):
     finally:
         if not started:
             process.stdout.close()
-        if process.poll() is None:
-            try:
+        try:
+            if process.poll() is None:
                 process.kill()
                 process.wait(timeout=KILL_TIMEOUT)
-            except (OSError, TimeoutExpired) as exc:
-                raise _UnconfirmedCleanup("WSL veto process exit could not be confirmed") from exc
+        except (OSError, TimeoutExpired) as exc:
+            raise _UnconfirmedCleanup("WSL veto process exit could not be confirmed") from exc
         if started:
             reader.join(timeout=KILL_TIMEOUT)
             if reader.is_alive():

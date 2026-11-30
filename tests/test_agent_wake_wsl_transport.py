@@ -161,6 +161,13 @@ class WakeWslTransportTests(unittest.TestCase):
         self.launch.assert_called_once()
         process.kill.assert_called_once_with()
 
+    def test_failed_process_readback_prevents_another_launch_on_the_binding(self):
+        process = self.process()
+        process.poll.side_effect = OSError("cannot read process state")
+        self.assertIsNone(self.observe()[2])
+        self.assertIsNone(self.observe()[2])
+        self.launch.assert_called_once()
+
     def test_complete_but_late_response_stays_unknown(self):
         self.process()
         with patch.object(transport, "monotonic", side_effect=(10, 10, 17, 18)):
