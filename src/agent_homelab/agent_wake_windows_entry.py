@@ -22,15 +22,15 @@ def run_windows_busy_worker(
 
     The task supplies the canonical UNC path, a clock returning integer seconds,
     and the polling schedule. Its independent verifier qualifies the executable,
-    WSL owner and bastion route. Recheck the console owner before each busy veto
-    read as well as at startup.
+    WSL owner and bastion route. Check the console owner at startup and on both
+    sides of route qualification before each busy veto read.
     """
 
     def verify_owner():
         return verify_windows_owner(expected_sid)
 
     def verify_route():
-        return verify_owner() is True and verify_limited_route() is True
+        return verify_owner() is True and verify_limited_route() is True and verify_owner() is True
 
     read_bastion_entries = bind_bastion_veto_reader(
         wsl_executable=wsl_executable,

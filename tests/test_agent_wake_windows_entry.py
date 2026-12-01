@@ -95,8 +95,12 @@ class WindowsBusyEntryTests(unittest.TestCase):
         self.assertEqual(self.power_calls, [])
 
     def test_lost_console_ownership_releases_without_another_bastion_read(self):
-        self.owner.side_effect = [True, True, False]
-        self.run_entry(iter([None, None]))
+        def polls():
+            yield
+            self.owner.return_value = False
+            yield
+
+        self.run_entry(polls())
         self.transport.assert_called_once()
         self.assertEqual([flags for _, flags in self.power_calls], [0x80000001, 0x80000000])
 
@@ -106,3 +110,12 @@ class WindowsBusyEntryTests(unittest.TestCase):
                 self.run_entry(iter([None]), verify_route=lambda result=result: result)
                 self.transport.assert_not_called()
                 self.assertEqual(self.power_calls, [])
+
+    def test_lost_console_during_route_qualification_refuses_veto_read_and_hold(self):
+        def qualify_route():
+            self.owner.return_value = False
+            return True
+
+        self.run_entry(iter([None]), verify_route=qualify_route)
+        self.transport.assert_not_called()
+        self.assertEqual(self.power_calls, [])
