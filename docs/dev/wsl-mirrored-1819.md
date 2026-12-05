@@ -243,3 +243,17 @@ Windows boot identity allows rollback even if WSL never started. The
 fixture exercises the full decision and sequencing path using fake
 operations. The qualified Windows host still needs a protected launcher
 to supply the trusted context and run its fixed Windows callbacks.
+
+### Owner-side Windows operations
+
+The Windows operation binding checks the current Windows SID, native boot
+time and actual user profile before every callback. Before requesting WSL
+shutdown it rechecks the restored configuration digest and both firewall
+stores. The shutdown callback invokes only the Windows system copy of WSL
+with its shutdown option. A subprocess timeout or ambiguous result belongs
+to the supervisor's existing reservation and manual-recovery path.
+
+Keep this binding behind the approved supervisor. The caller supplies
+the validated packet, private state directory, bounded subprocess
+execution and independent post-recovery baseline proof. The Windows
+callback fixture uses stub operations and makes no host changes.
