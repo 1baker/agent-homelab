@@ -274,3 +274,19 @@ directory. A durable retain receipt preserves the verified cutover when
 later evidence is missing. A durable rolled-back receipt prevents another
 rollback or a late retain. An incomplete or uncertain reservation blocks
 automatic redispatch and requires owner recovery.
+
+### Windows owner launcher
+
+Prepare a separately reviewed private owner request with its exact digest.
+The request binds the owner SID, original Windows boot, attempt, reviewed
+packet and exposure digests, and collection and recovery-proof windows.
+The launcher queries the Windows owner and actual boot from PowerShell.
+It accepts post-switch and recovery evidence from the protected collector
+directory only when it matches that Windows boot. It stages exact approved
+backup bytes only on the rollback path. Completion of rollback requires
+fresh NAT service readback from a recovered guest. If that proof is absent
+or uncertain, the recorded reservation leaves the attempt for the owner.
+
+The current fixtures exercise timeout recovery, replay and proof refusal.
+The launcher must be reviewed with its exact private runtime inputs
+before any operator arms it.

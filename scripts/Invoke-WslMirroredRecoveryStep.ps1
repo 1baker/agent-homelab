@@ -1,7 +1,7 @@
 # Fixed operation bridge for a reviewed Windows supervisor. JSON input is private.
 [CmdletBinding()]
 param(
-    [ValidateSet('restore-config', 'restore-firewall', 'verify-settings', 'shutdown-wsl')]
+    [ValidateSet('identify-owner', 'restore-config', 'restore-firewall', 'verify-settings', 'shutdown-wsl')]
     [string]$Operation
 )
 
@@ -39,6 +39,10 @@ function Invoke-WslRecoveryStep {
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
+        if ($Operation -ceq 'identify-owner') {
+            [Console]::Out.WriteLine((Get-WslRecoveryHostIdentity | ConvertTo-Json -Compress))
+            exit 0
+        }
         $chars = New-Object char[] 131073
         $count = [Console]::In.ReadBlock($chars, 0, $chars.Length)
         $bindingJson = [string]::new($chars, 0, $count)
