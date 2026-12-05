@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .model import InventoryError, load_inventory
+from .tailnet_policy_candidate import CandidateError, decode_binding_record, render_policy_candidate
 
 TOKEN_URL = "https://api.tailscale.com/api/v2/oauth/token"  # noqa: S105
 POLICY_URL = "https://api.tailscale.com/api/v2/tailnet/-/acl"
@@ -363,6 +364,34 @@ def read_policy(settings: Settings, snapshot_dir: str | Path, *, transport: Tran
     return {"status": "SNAPSHOT_SAVED", "etag": etag, "sha256": manifest["sha256"]}
 
 
+def prepare_policy_candidate(
+    snapshot: str | Path,
+    bindings: str | Path,
+    bindings_sha256: str,
+    candidate: str | Path,
+) -> dict[str, Any]:
+    """Prepare private candidate bytes without loading credentials or calling the provider."""
+    binding_bytes = _private_read(bindings)
+    if not SHA_RE.fullmatch(bindings_sha256) or _sha(binding_bytes) != bindings_sha256:
+        raise PolicyError("BINDINGS_HASH_MISMATCH")
+    baseline, manifest = _snapshot(snapshot)
+    try:
+        body = render_policy_candidate(baseline, decode_binding_record(binding_bytes))
+    except CandidateError as exc:
+        raise PolicyError(str(exc).upper()) from None
+    if len(body) > MAX_BODY:
+        raise PolicyError("PRIVATE_FILE_TOO_LARGE")
+    _private_write(candidate, body)
+    return {
+        "status": "CANDIDATE_PREPARED",
+        "authority": manifest["authority"],
+        "etag": manifest["etag"],
+        "baseline_sha256": manifest["sha256"],
+        "bindings_sha256": bindings_sha256,
+        "candidate_sha256": _sha(body),
+    }
+
+
 def plan_policy(
     settings: Settings,
     snapshot: str | Path,
@@ -539,6 +568,11 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
     read = sub.add_parser("read", help="save canonical raw policy and ETag privately")
     read.add_argument("--inventory", default="homelab.yaml")
     read.add_argument("--snapshot-dir", required=True)
+    candidate = sub.add_parser("candidate", help="derive a private candidate from exact rendered bindings offline")
+    candidate.add_argument("--snapshot", required=True)
+    candidate.add_argument("--bindings", required=True)
+    candidate.add_argument("--bindings-sha256", required=True)
+    candidate.add_argument("--candidate", required=True)
     plan = sub.add_parser("plan", help="save a private diff and vendor validation result")
     plan.add_argument("--inventory", default="homelab.yaml")
     plan.add_argument("--snapshot", required=True)
@@ -564,6 +598,8 @@ def run(args: argparse.Namespace) -> int:
     try:
         if args.tailscale_command == "enroll":
             result = enroll(args.credential_file)
+        elif args.tailscale_command == "candidate":
+            result = prepare_policy_candidate(args.snapshot, args.bindings, args.bindings_sha256, args.candidate)
         else:
             settings = Settings.from_inventory(args.inventory)
             if args.tailscale_command == "read":

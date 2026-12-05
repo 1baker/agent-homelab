@@ -9,7 +9,7 @@ from ipaddress import IPv4Address, ip_network
 from .tailnet_binding_plan import _TAILNET_IPV4
 
 _STRING = r'"(?:[^"\\\x00-\x1f]|\\.)*"'
-_COMMENTS = re.compile(rf"{_STRING}|//[^\r\n]*|/\*[\s\S]*?\*/")
+_COMMENTS = re.compile(rf"{_STRING}|//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)")
 _TRAILING_COMMAS = re.compile(rf"{_STRING}|,(?=\s*[\]}}])")
 _SPACE = re.compile(r"\s*")
 _COLON = re.compile(r"\s*:\s*")
@@ -32,19 +32,27 @@ def _reject_constant(_value):
     raise CandidateError("policy_invalid")
 
 
+def _hide_comment(match):
+    token = match[0]
+    if token.startswith("/*") and not token.endswith("*/"):
+        raise CandidateError("policy_invalid")
+    return re.sub(r"[^\r\n]", " ", token) if token.startswith("/") else token
+
+
 def _read_policy(data: bytes):
     try:
         source = data.decode("utf-8")
         # Keep character offsets while giving the strict JSON decoder HuJSON's
         # comment and trailing comma semantics.
-        uncommented = _COMMENTS.sub(
-            lambda match: re.sub(r"[^\r\n]", " ", match[0]) if match[0].startswith("/") else match[0], source
-        )
+        uncommented = _COMMENTS.sub(_hide_comment, source)
+
         def hide_trailing_comma(match):
             if match[0] != ",":
                 return match[0]
-            before = uncommented[:match.start()].rstrip()
-            return " " if before and before[-1] not in "{[,:" else ","
+            preceding = match.start() - 1
+            while preceding >= 0 and uncommented[preceding] in " \t\r\n":
+                preceding -= 1
+            return " " if preceding >= 0 and uncommented[preceding] not in "{[,:" else ","
 
         normalized = _TRAILING_COMMAS.sub(hide_trailing_comma, uncommented)
         decoder = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_reject_constant)
@@ -149,6 +157,16 @@ def _desired_grant(bindings: dict):
     return address, ports, {
         "src": [account], "dst": [f"{address}/32"], "ip": [f"tcp:{port}" for port in sorted(ports)],
     }
+
+
+def decode_binding_record(payload: bytes) -> dict:
+    try:
+        record = json.loads(payload, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        if not isinstance(record, dict):
+            raise ValueError
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise CandidateError("bindings_invalid") from exc
+    return record
 
 
 def render_policy_candidate(baseline: bytes, bindings: dict) -> bytes:

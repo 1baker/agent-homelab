@@ -102,6 +102,31 @@ live read/plan acceptance. Public status contains outcomes and hashes; full
 policy bytes and diffs stay private. Provider errors are classified without
 retaining or printing their response bodies.
 
+### Derive a candidate from inventory
+
+An inventory with a `tailnet_binding_plan` can render a private
+`tailnet-bindings.json` alongside the render manifest. Supply a qualified
+node and tailnet address, an exact approved account and service paths, and the
+complete occupied ports and ingress observations. The planner preserves a
+qualified incumbent and selects a remaining port from the approved range.
+The artifact is outside the deployable node files. The manifest records its
+SHA-256, and the render does not activate any binding.
+
+Keep the rendered artifact and the saved policy snapshot in private
+directories outside Git. Use the manifest digest to prepare candidate bytes
+locally before asking the provider to plan.
+
+```sh
+agent-homelab tailscale-policy candidate --snapshot /private/policy-snapshot --bindings /private/rendered/tailnet-bindings.json --bindings-sha256 BINDINGS_SHA256 --candidate /private/candidate.hujson
+```
+
+In plain English: this command verifies the binding and saved policy digests,
+preserves unrelated policy text, and writes one private candidate. It needs no
+credentials or network connection. If an existing ACL or grant may already
+cover the destination or its access cannot be resolved, it refuses the
+candidate. Pass the written candidate to `tailscale-policy plan` for the
+existing provider validation and review.
+
 ## Conditional writes, deferred until needed
 
 A separate writer reference must be configured explicitly. Leave it absent for

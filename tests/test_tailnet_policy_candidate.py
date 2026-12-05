@@ -1,5 +1,12 @@
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
+from agent_homelab import tailscale_policy
 from agent_homelab.tailnet_policy_candidate import CandidateError, render_policy_candidate
 
 
@@ -54,3 +61,46 @@ class TailnetPolicyCandidateTests(TestCase):
         ):
             with self.subTest(bindings=bindings), self.assertRaisesRegex(CandidateError, "bindings_invalid"):
                 render_policy_candidate(b"{}", bindings)
+
+    def test_snapshot_adapter_checks_binding_pin_and_writes_private_candidate(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            snapshot = root / "snapshot"
+            snapshot.mkdir(mode=0o700)
+            baseline = b'{"grants":[]}\n'
+            tailscale_policy._private_write(snapshot / "policy.hujson", baseline)
+            tailscale_policy._private_write(snapshot / "manifest.json", json.dumps({
+                "version": 1, "authority": "console",
+                "etag": '"fixture-1"', "sha256": hashlib.sha256(baseline).hexdigest(),
+            }).encode())
+            bindings = root / "bindings.json"
+            raw = json.dumps(self.bindings).encode()
+            tailscale_policy._private_write(bindings, raw)
+            candidate = root / "candidate.hujson"
+            with patch.object(tailscale_policy, "PolicyClient", side_effect=AssertionError("provider access")):
+                with self.assertRaisesRegex(tailscale_policy.PolicyError, "BINDINGS_HASH_MISMATCH"):
+                    tailscale_policy.prepare_policy_candidate(snapshot, bindings, "0" * 64, candidate)
+                self.assertFalse(candidate.exists())
+                result = tailscale_policy.prepare_policy_candidate(
+                    snapshot, bindings, hashlib.sha256(raw).hexdigest(), candidate,
+                )
+            self.assertEqual(result["etag"], '"fixture-1"')
+            self.assertEqual(result["candidate_sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
+            self.assertEqual(tailscale_policy._private_read(candidate), render_policy_candidate(baseline, self.bindings))
+            with patch.object(tailscale_policy, "PolicyClient") as client:
+                client.return_value.validate.return_value = "VALID"
+                planned = tailscale_policy.plan_policy(
+                    SimpleNamespace(authority="console"), snapshot, candidate, root / "plan",
+                )
+                client.return_value.validate.assert_called_once_with(candidate.read_bytes())
+            self.assertEqual(planned["baseline_sha256"], result["baseline_sha256"])
+            self.assertEqual(planned["candidate_sha256"], result["candidate_sha256"])
+            self.assertEqual(planned["etag"], result["etag"])
+
+            malformed = root / "malformed.json"
+            raw = b'{"account":"one@example.net","account":"two@example.net"}'
+            tailscale_policy._private_write(malformed, raw)
+            with self.assertRaisesRegex(tailscale_policy.PolicyError, "BINDINGS_INVALID"):
+                tailscale_policy.prepare_policy_candidate(
+                    snapshot, malformed, hashlib.sha256(raw).hexdigest(), root / "refused.hujson",
+                )

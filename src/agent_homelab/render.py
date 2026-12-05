@@ -29,7 +29,7 @@ def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, 
     target = Path(output_dir).expanduser().resolve()
     if target.exists():
         shutil.rmtree(target)
-    target.mkdir(parents=True)
+    target.mkdir(parents=True, mode=0o700 if binding_record is not None else 0o777)
 
     rendered_nodes: dict[str, dict[str, Any]] = {}
     for node_name, node in inventory.nodes.items():
