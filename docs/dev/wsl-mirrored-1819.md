@@ -231,3 +231,15 @@ directory. The validator rejects unapproved paths, alternate data stream
 syntax, reparse points, extra fields, stale boot identities and a
 mismatched networking mode. Treat validation as input admission only.
 The Windows supervisor still owns execution, effect readback and recovery.
+
+### Composed recovery rehearsal
+
+The recovery coordinator verifies the reviewed packet before selecting any
+operation. It evaluates WSL evidence against the exact exposure bytes read
+from that packet. A positive report retains mirrored mode. A bound failure
+starts once-only rollback, and absent or unqualified evidence remains
+pending until the collection deadline. After the deadline, the independent
+Windows boot identity allows rollback even if WSL never started. The
+fixture exercises the full decision and sequencing path using fake
+operations. The qualified Windows host still needs a protected launcher
+to supply the trusted context and run its fixed Windows callbacks.

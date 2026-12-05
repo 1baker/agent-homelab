@@ -64,6 +64,10 @@ def load_exposure_targets(path, scope_sha256):
         raise ValueError("matrix path required")
     with open(path, "rb") as reader:
         raw = read_bounded(reader)
+    return decode_exposure_targets(raw, scope_sha256)
+
+
+def decode_exposure_targets(raw, scope_sha256):
     if hashlib.sha256(raw).hexdigest() != scope_sha256:
         raise ValueError("scope digest mismatch")
     matrix = load_object(raw)
@@ -97,7 +101,7 @@ def exposure_problems(observations, targets):
     return problems
 
 
-def evaluate(args, evidence):
+def evaluate(args, evidence, *, exposure_bytes=None):
     expected = {
         "schema": 1, "phase": args.phase, "attempt": args.attempt,
         "boot": args.boot, "scope_sha256": args.scope_sha256,
@@ -122,7 +126,10 @@ def evaluate(args, evidence):
     problems.extend(key for key in sorted(required) if checks.get(key) != "pass")
     if args.phase == "post-switch":
         try:
-            targets = load_exposure_targets(args.exposure_matrix, args.scope_sha256)
+            if exposure_bytes is None:
+                targets = load_exposure_targets(args.exposure_matrix, args.scope_sha256)
+            else:
+                targets = decode_exposure_targets(exposure_bytes, args.scope_sha256)
         except (ValueError, OSError, RecursionError):
             problems.append("exposure_matrix_unavailable_or_invalid")
         else:
