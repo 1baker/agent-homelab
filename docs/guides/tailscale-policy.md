@@ -112,6 +112,9 @@ qualified incumbent and selects a remaining port from the approved range.
 The artifact is outside the deployable node files. The manifest records its
 SHA-256, and the render does not activate any binding.
 
+This is an optional addition to inventory schema version 1. Existing
+inventories require no migration and render the same files without this block.
+
 Keep the rendered artifact and the saved policy snapshot in private
 directories outside Git. Use the manifest digest to prepare candidate bytes
 locally before asking the provider to plan.

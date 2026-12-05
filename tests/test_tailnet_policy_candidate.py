@@ -52,7 +52,7 @@ class TailnetPolicyCandidateTests(TestCase):
                 render_policy_candidate(before, self.bindings)
 
     def test_refuses_duplicate_policy_keys_and_invalid_binding(self):
-        for before in (b'{"grants":[],"grants":[]}', b'{"grants":[,]}', b'{"grants":[], ,}'):
+        for before in (b'{"grants":[],"grants":[]}', b'{"grants":[,]}', b'{"grants":[], ,}', b'{} /* unclosed'):
             with self.subTest(before=before), self.assertRaisesRegex(CandidateError, "policy_invalid"):
                 render_policy_candidate(before, self.bindings)
         for bindings in (
@@ -61,6 +61,12 @@ class TailnetPolicyCandidateTests(TestCase):
         ):
             with self.subTest(bindings=bindings), self.assertRaisesRegex(CandidateError, "bindings_invalid"):
                 render_policy_candidate(b"{}", bindings)
+
+    def test_existing_acl_with_disjoint_port_is_preserved(self):
+        before = b'{"acls":[{"action":"accept","src":["*"],"dst":["100.64.1.10:443"]}]}'
+        result = render_policy_candidate(before, self.bindings)
+        self.assertTrue(result.startswith(before[:-1]))
+        self.assertEqual(json.loads(result)["acls"], json.loads(before)["acls"])
 
     def test_snapshot_adapter_checks_binding_pin_and_writes_private_candidate(self):
         with TemporaryDirectory() as scratch:
@@ -86,7 +92,9 @@ class TailnetPolicyCandidateTests(TestCase):
                 )
             self.assertEqual(result["etag"], '"fixture-1"')
             self.assertEqual(result["candidate_sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
-            self.assertEqual(tailscale_policy._private_read(candidate), render_policy_candidate(baseline, self.bindings))
+            self.assertEqual(
+                tailscale_policy._private_read(candidate), render_policy_candidate(baseline, self.bindings),
+            )
             with patch.object(tailscale_policy, "PolicyClient") as client:
                 client.return_value.validate.return_value = "VALID"
                 planned = tailscale_policy.plan_policy(

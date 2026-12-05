@@ -66,7 +66,7 @@ class TailnetBindingPlanTests(TestCase):
         model, browser = self.observations
         for observation in (
             replace(browser, paths=("/", "/viewer", "/other")),
-            replace(browser, origin_host="0.0.0.0"),
+            replace(browser, origin_host="0.0.0.0"),  # noqa: S104 - synthetic rejection case
             replace(browser, node="other"),
         ):
             with self.subTest(observation=observation), self.assertRaisesRegex(
