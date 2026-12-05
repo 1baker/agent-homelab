@@ -171,3 +171,16 @@ state. It emits no process command lines, environment values, interface
 hardware addresses or service descriptions. Failed or unparseable
 sections stay unknown. Keep the actual snapshot with the private Windows
 evidence and compare both before running any service or exposure checks.
+
+### Windows config rollback binding
+
+The config restore primitive accepts an owner-selected `.wslconfig` and
+separately preserved backup. Require the exact reviewed candidate and
+backup digests. Stage the backup on the same volume, verify it, replace
+the current file atomically and verify the restored bytes before
+reporting success. The owner supervisor retains exclusive control of the
+profile path and its parent directories throughout the operation.
+Unexpected file identity or content stops recovery for operator review.
+
+The fixture uses disposable Windows files only. Firewall restoration,
+rollback admission and any WSL shutdown are separate owner-bound steps.
