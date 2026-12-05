@@ -1,0 +1,20 @@
+# Planning example. Supply reviewed immutable image digests before use.
+name: screenshot-to-code-example
+services:
+  gateway:
+    image: ${SCREENSHOT_GATEWAY_IMAGE:?set a reviewed gateway image digest}
+    ports:
+      - "127.0.0.1:18731:8080"
+    networks: [ingress, application]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+  backend:
+    image: ${SCREENSHOT_BACKEND_IMAGE:?set a reviewed backend image digest}
+    environment:
+      BACKEND_PORT: "7001"
+    networks: [application]
+    security_opt: [no-new-privileges:true]
+networks:
+  ingress: {}
+  application:
+    internal: true

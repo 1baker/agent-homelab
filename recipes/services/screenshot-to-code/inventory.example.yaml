@@ -1,0 +1,36 @@
+# Fixture for offline rendering. These domains and addresses are reserved examples.
+schema_version: 1
+site:
+  domain: example.invalid
+  timezone: Etc/UTC
+nodes:
+  edge:
+    roles: [service_host, edge_gateway]
+    connect:
+      address: 192.0.2.30
+    edge:
+      mode: tunnel
+      trusted_ips: [127.0.0.1/32, 198.51.100.1/32]
+      docker_gateway: 198.51.100.1
+      docker_network: example_edge_proxy
+      entrypoints:
+        auth: {port: 9080}
+        apps: {port: 9082}
+      authelia:
+        hostname: auth.example.invalid
+        entrypoint: auth
+services:
+  screenshot-to-code:
+    upstream:
+      node: edge
+      scheme: http
+      host: 127.0.0.1
+      port: 18731
+      port_source: compose.example.yaml gateway ports
+      bridge: {port: 18741}
+    public:
+      enabled: true
+      hostname: screenshot-to-code.example.invalid
+      edge_node: edge
+      entrypoint: apps
+      auth: {provider: authelia, policy: two_factor}
