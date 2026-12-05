@@ -2,9 +2,11 @@ import hashlib
 import json
 import stat
 from dataclasses import replace
+from ipaddress import IPv4Network
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 import yaml
 
@@ -20,6 +22,8 @@ from agent_homelab.tailnet_binding_plan import (
 
 class TailnetBindingPlanTests(TestCase):
     def setUp(self):
+        scope = patch("agent_homelab.tailnet_binding_plan._TAILNET_IPV4", IPv4Network("192.0.2.0/24"))
+        self.enterContext(scope)
         self.approved = (
             ApprovedService("browser", ("/", "/viewer")),
             ApprovedService("model", ("/api",)),
@@ -32,7 +36,7 @@ class TailnetBindingPlanTests(TestCase):
     def plan(self, *, approved=None, observations=None, **kwargs):
         inputs = {
             "node": "home",
-            "address": "100.64.1.10",
+            "address": "192.0.2.10",
             "port_range": (10443, 10446),
             "occupied_ports": (10443, 10444),
             **kwargs,
@@ -47,7 +51,7 @@ class TailnetBindingPlanTests(TestCase):
         plan = self.plan()
         self.assertEqual(
             [(row.service, row.address, row.port) for row in plan],
-            [("browser", "100.64.1.10", 10444), ("model", "100.64.1.10", 10445)],
+            [("browser", "192.0.2.10", 10444), ("model", "192.0.2.10", 10445)],
         )
         self.assertEqual(plan[0].paths, ("/", "/viewer"))
         self.assertEqual(plan[0].origin_port, 4100)
@@ -92,18 +96,20 @@ class TailnetBindingPlanTests(TestCase):
 
     def test_refuses_outside_ipv4_tailnet_and_exhausted_ports(self):
         with self.assertRaisesRegex(BindingPlanError, "tailnet_address_invalid"):
-            self.plan(address="192.0.2.10")
+            self.plan(address="198.51.100.10")
         with self.assertRaisesRegex(BindingPlanError, "tailnet_port_unavailable"):
             self.plan(occupied_ports=(10443, 10444, 10445, 10446))
 
 
 class TailnetInventoryRenderTests(TestCase):
     def setUp(self):
+        scope = patch("agent_homelab.tailnet_binding_plan._TAILNET_IPV4", IPv4Network("192.0.2.0/24"))
+        self.enterContext(scope)
         self.example = yaml.safe_load((Path(__file__).parent / "fixtures" / "tunnel.yaml").read_text())
         self.example["tailnet_binding_plan"] = {
             "node": "edge",
-            "address": "100.64.1.10",
-            "account": "operator@example.net",
+            "address": "192.0.2.10",
+            "account": "operator@example.invalid",
             "port_range": [10443, 10446],
             "occupied_ports": [10443],
             "approved": [{"service": "browser", "paths": ["/", "/guacamole"]}],
@@ -129,7 +135,7 @@ class TailnetInventoryRenderTests(TestCase):
             content = artifact.read_bytes()
             record = json.loads(content)
             self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o600)
-            self.assertEqual(record["account"], "operator@example.net")
+            self.assertEqual(record["account"], "operator@example.invalid")
             self.assertEqual(record["bindings"][0]["port"], 10444)
             self.assertEqual(manifest["tailnet_bindings_sha256"], hashlib.sha256(content).hexdigest())
             self.assertEqual(list((output / "nodes").rglob(artifact.name)), [])
@@ -160,7 +166,7 @@ class TailnetInventoryRenderTests(TestCase):
             inventory.write_text(yaml.safe_dump(self.example))
             with self.assertRaises(InventoryError):
                 load_inventory(inventory)
-            plan["account"] = "operator@example.net"
+            plan["account"] = "operator@example.invalid"
             plan["approved"][0]["service"] = "unknown"
             inventory.write_text(yaml.safe_dump(self.example))
             with self.assertRaisesRegex(InventoryError, "approved_service_unknown"):
