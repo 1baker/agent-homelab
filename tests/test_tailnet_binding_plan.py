@@ -104,6 +104,16 @@ class TailnetBindingPlanTests(TestCase):
         with self.assertRaisesRegex(BindingPlanError, "incumbent_port_reserved"):
             self.plan(reserved_ports=(10444,))
 
+    def test_retains_reserved_incumbent_only_when_both_owners_match(self):
+        owner = OccupiedPortOwner(10444, "browser", 4100)
+        browser, _ = self.plan(reserved_ports=(10444,), reservation_owners=(owner,))
+        self.assertEqual(browser.port, 10444)
+        for other in (replace(owner, service="model"), replace(owner, origin_port=4101)):
+            with self.subTest(owner=other), self.assertRaisesRegex(BindingPlanError, "incumbent_port_reserved"):
+                self.plan(reserved_ports=(10444,), reservation_owners=(other,))
+        with self.assertRaisesRegex(BindingPlanError, "incumbent_owner_unqualified"):
+            self.plan(reserved_ports=(10444,), reservation_owners=(owner,), occupied_port_owners=())
+
     def test_refuses_unknown_or_wrong_incumbent_port_owner(self):
         for owners in ((), (OccupiedPortOwner(10444, "other", 4100),)):
             with self.subTest(owners=owners), self.assertRaisesRegex(BindingPlanError, "incumbent_owner_unqualified"):
@@ -196,6 +206,39 @@ class TailnetInventoryRenderTests(TestCase):
                 render_inventory(load_inventory(inventory), output, approval=self.approval)
             self.assertEqual(prior.read_text(), "keep")
 
+    def test_maintenance_reports_node_drift_without_private_artifact(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            destination = root / "deployed"
+            self.example["nodes"]["edge"]["deploy"] = {"mode": "local", "root": str(destination)}
+            inventory = root / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            with redirect_stdout(io.StringIO()) as report:
+                self.assertEqual(main(["maintenance", "--inventory", str(inventory)]), 0)
+            plan = json.loads(report.getvalue())
+            self.assertEqual(plan["drifted_nodes"], ["edge"])
+            self.assertFalse(destination.exists())
+
+    def test_reserved_incumbent_requires_exclusive_matching_entrypoint(self):
+        edge = self.example["nodes"]["edge"]["edge"]
+        edge["entrypoints"]["apps"]["tailnet_https_port"] = 10444
+        plan = self.example["tailnet_binding_plan"]
+        origin = edge["entrypoints"]["apps"]["port"]
+        plan["observed"][0].update(tailnet_port=10444, origin_port=origin)
+        plan["occupied_ports"].append(10444)
+        plan["occupied_port_owners"] = [{"port": 10444, "service": "browser", "origin_port": origin}]
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            inventory, output = root / "inventory.yaml", root / "rendered"
+            inventory.write_text(yaml.safe_dump(self.example))
+            with self.assertRaisesRegex(InventoryError, "incumbent_port_reserved"):
+                render_inventory(load_inventory(inventory), output, approval=self.approval)
+            del self.example["services"]["notes"]
+            inventory.write_text(yaml.safe_dump(self.example))
+            render_inventory(load_inventory(inventory), output, approval=self.approval)
+            record = json.loads((output / "tailnet-bindings.json").read_text())
+            self.assertEqual(record["bindings"][0]["port"], 10444)
+
     def test_documented_cli_flow_shares_private_paths_and_approval(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -227,12 +270,25 @@ class TailnetInventoryRenderTests(TestCase):
             with redirect_stdout(io.StringIO()), patch(
                 "agent_homelab.tailscale_policy.PolicyClient", side_effect=AssertionError("provider access"),
             ):
-                self.assertEqual(main([
-                    "tailscale-policy", "candidate", "--snapshot", str(snapshot),
-                    "--bindings", str(output / "tailnet-bindings.json"), "--bindings-sha256", digest,
+                candidate_args = [
+                    "tailscale-policy", "candidate", "--snapshot", str(snapshot), "--inventory", str(inventory),
+                    "--bindings", str(output / "tailnet-bindings.json"),
                     "--approval", str(approval), "--approval-sha256", self.approval.sha256,
                     "--candidate", str(candidate),
-                ]), 0)
+                ]
+                artifact = output / "tailnet-bindings.json"
+                original = artifact.read_bytes()
+                edited = json.loads(original)
+                edited["bindings"][0]["port"] += 1
+                artifact.write_text(json.dumps(edited))
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(main([
+                        *candidate_args, "--bindings-sha256", hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                    ]), 2)
+                self.assertIn("BINDINGS_RENDER_MISMATCH", errors.getvalue())
+                self.assertFalse(candidate.exists())
+                artifact.write_bytes(original)
+                self.assertEqual(main([*candidate_args, "--bindings-sha256", digest]), 0)
             self.assertIn(b'"tcp:10444"', candidate.read_bytes())
 
     def test_render_seals_bindings_outside_deployable_node_tree(self):

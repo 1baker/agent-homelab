@@ -34,8 +34,10 @@ AUTHELIA_IMAGE = "authelia/authelia:4.39.20"
 
 def render_inventory(
     inventory: Inventory, output_dir: str | Path, *, approval: OptionAApproval | None = None,
+    include_tailnet_bindings: bool = True,
 ) -> dict[str, Any]:
-    binding_record = validate_tailnet_bindings(inventory, approval)
+    """Render deployable nodes and, for full renders, private planning evidence."""
+    binding_record = validate_tailnet_bindings(inventory, approval) if include_tailnet_bindings else None
     if binding_record is None:
         target = Path(output_dir).expanduser().resolve()
     else:
@@ -108,17 +110,30 @@ def validate_tailnet_bindings(inventory: Inventory, approval: OptionAApproval | 
     observations = tuple(
         ObservedIngress(**{**row, "paths": tuple(row["paths"])}) for row in plan["observed"]
     )
-    declared_ports = {
-        entry["tailnet_https_port"]
-        for entry in inventory.nodes[node].get("edge", {}).get("entrypoints", {}).values()
-        if "tailnet_https_port" in entry
-    }
+    edge = inventory.nodes[node].get("edge", {})
+    reserved = [
+        (name, entry) for name, entry in edge.get("entrypoints", {}).items() if "tailnet_https_port" in entry
+    ]
+    declared_ports = [entry["tailnet_https_port"] for _, entry in reserved]
+    service_entrypoints = {}
+    for service, config in inventory.services.items():
+        public = config.get("public", {})
+        if public.get("enabled") and public.get("edge_node") == node:
+            service_entrypoints.setdefault(public["entrypoint"], []).append(service)
+    shared_entrypoints = {edge.get(role, {}).get("entrypoint") for role in ("authelia", "dashboard")}
+    reservation_owners = []
+    for name, entry in reserved:
+        port = entry["tailnet_https_port"]
+        services = service_entrypoints.get(name, [])
+        if len(services) == 1 and name not in shared_entrypoints and declared_ports.count(port) == 1:
+            reservation_owners.append(OccupiedPortOwner(port, services[0], entry["port"]))
     try:
         approval.require(plan["account"], approved)
         bindings = plan_tailnet_bindings(
             approved, observations, node=node, address=plan["address"], port_range=tuple(plan["port_range"]),
             occupied_ports=plan["occupied_ports"], reserved_ports=declared_ports,
             occupied_port_owners=tuple(OccupiedPortOwner(**row) for row in plan.get("occupied_port_owners", ())),
+            reservation_owners=reservation_owners,
         )
     except BindingPlanError as exc:
         raise InventoryError(str(exc)) from exc
@@ -127,7 +142,12 @@ def validate_tailnet_bindings(inventory: Inventory, approval: OptionAApproval | 
         "account": plan["account"],
         "approval_sha256": approval.sha256,
         "input_sha256": hashlib.sha256(
-            json.dumps({"plan": plan, "declared_ports": sorted(declared_ports)}, sort_keys=True).encode()
+            json.dumps({
+                "plan": plan, "declared_ports": sorted(declared_ports),
+                "reservation_owners": [
+                    asdict(owner) for owner in sorted(reservation_owners, key=lambda item: item.port)
+                ],
+            }, sort_keys=True).encode()
         ).hexdigest(),
         "bindings": [asdict(binding) for binding in bindings],
     }

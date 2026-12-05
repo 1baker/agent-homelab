@@ -305,7 +305,7 @@ def _port_available(port: int) -> bool:
 def _maintenance(inventory_path: str) -> int:
     inventory = load_inventory(inventory_path)
     with tempfile.TemporaryDirectory() as temp_dir:
-        render_inventory(inventory, temp_dir)
+        render_inventory(inventory, temp_dir, include_tailnet_bindings=False)
         plans = []
         for node_name, node in inventory.nodes.items():
             if node.get("deploy"):

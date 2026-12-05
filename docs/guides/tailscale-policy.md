@@ -128,17 +128,19 @@ outside Git for this render. The approval record must come from the recorded
 decision, independently of the inventory and rendered binding artifact.
 
 Keep the rendered artifact and the saved policy snapshot in private
-directories outside Git. Use its manifest digest and the same approval record
-to prepare candidate bytes locally before asking the provider to plan.
+directories outside Git. Reuse the same inventory, its rendered binding
+digest, and the same approval record to prepare candidate bytes locally.
 
 ```sh
 agent-homelab tailscale-policy candidate --snapshot /private/policy-snapshot \
+  --inventory /private/inventory.yaml \
   --bindings /private/rendered/tailnet-bindings.json --bindings-sha256 BINDINGS_SHA256 \
   --approval /private/option-a.json --approval-sha256 APPROVAL_SHA256 \
   --candidate /private/candidate.hujson
 ```
 
-In plain English: this command verifies the binding and saved policy digests,
+In plain English: this command recompiles the inventory and verifies that it
+produces the exact binding artifact. It verifies the saved policy digest,
 checks each service and path against the independent approval, preserves
 unrelated policy text, and writes one private candidate. It needs no
 credentials or network connection. If an existing ACL or grant may already

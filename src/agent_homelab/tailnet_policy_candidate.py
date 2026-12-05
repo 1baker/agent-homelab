@@ -144,14 +144,17 @@ def _desired_grant(bindings: dict):
         if address not in _TAILNET_IPV4:
             raise ValueError
         ports = set()
+        services = set()
         for row in rows:
-            port = row["port"]
+            port, service = row["port"], row["service"]
             if (
                 row["address"] != str(address) or row["protocol"] != "tcp"
                 or type(port) is not int or not 1 <= port <= 65535 or port in ports
+                or not isinstance(service, str) or service in services
             ):
                 raise ValueError
             ports.add(port)
+            services.add(service)
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise CandidateError("bindings_invalid") from exc
     return address, ports, {

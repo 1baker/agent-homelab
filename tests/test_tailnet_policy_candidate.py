@@ -100,6 +100,12 @@ class TailnetPolicyCandidateTests(TestCase):
         with self.assertRaisesRegex(CandidateError, "option_a_binding_approval_mismatch"):
             render_policy_candidate(b"{}", {**self.bindings, "approval_sha256": "0" * 64}, self.approval)
 
+    def test_refuses_duplicate_approved_service_at_another_port(self):
+        first, second = self.bindings["bindings"]
+        repeated = {**self.bindings, "bindings": [first, second, {**second, "port": 10446}]}
+        with self.assertRaisesRegex(CandidateError, "bindings_invalid"):
+            render_policy_candidate(b"{}", repeated, self.approval)
+
     def test_snapshot_adapter_checks_binding_pin_and_writes_private_candidate(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -118,11 +124,12 @@ class TailnetPolicyCandidateTests(TestCase):
             with patch.object(tailscale_policy, "PolicyClient", side_effect=AssertionError("provider access")):
                 with self.assertRaisesRegex(tailscale_policy.PolicyError, "BINDINGS_HASH_MISMATCH"):
                     tailscale_policy.prepare_policy_candidate(
-                        snapshot, bindings, "0" * 64, candidate, approval=self.approval,
+                        snapshot, bindings, "0" * 64, candidate, approval=self.approval, expected_bindings=raw,
                     )
                 self.assertFalse(candidate.exists())
                 result = tailscale_policy.prepare_policy_candidate(
-                    snapshot, bindings, hashlib.sha256(raw).hexdigest(), candidate, approval=self.approval,
+                    snapshot, bindings, hashlib.sha256(raw).hexdigest(), candidate,
+                    approval=self.approval, expected_bindings=raw,
                 )
             self.assertEqual(result["etag"], '"fixture-1"')
             self.assertEqual(result["candidate_sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
@@ -146,5 +153,5 @@ class TailnetPolicyCandidateTests(TestCase):
             with self.assertRaisesRegex(tailscale_policy.PolicyError, "BINDINGS_INVALID"):
                 tailscale_policy.prepare_policy_candidate(
                     snapshot, malformed, hashlib.sha256(raw).hexdigest(), root / "refused.hujson",
-                    approval=self.approval,
+                    approval=self.approval, expected_bindings=raw,
                 )

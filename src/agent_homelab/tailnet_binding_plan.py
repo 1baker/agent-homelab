@@ -113,6 +113,7 @@ def plan_tailnet_bindings(
     occupied_ports: Iterable[int],
     reserved_ports: Iterable[int] = (),
     occupied_port_owners: Iterable[OccupiedPortOwner] = (),
+    reservation_owners: Iterable[OccupiedPortOwner] = (),
 ) -> tuple[TailnetBinding, ...]:
     """Plan from complete observations for the selected node and its TCP ports.
 
@@ -139,6 +140,13 @@ def plan_tailnet_bindings(
         not _port(owner.port) or not _port(owner.origin_port) or owner.port not in occupied for owner in owners
     ):
         raise BindingPlanError("incumbent_owner_evidence_invalid")
+
+    reservations = tuple(reservation_owners)
+    reserved_owner_by_port = {owner.port: owner for owner in reservations}
+    if len(reserved_owner_by_port) != len(reservations) or any(
+        owner.port not in reserved or not _port(owner.origin_port) for owner in reservations
+    ):
+        raise BindingPlanError("reservation_owner_evidence_invalid")
 
     approvals = sorted(approved, key=lambda item: item.service)
     if not approvals or len({item.service for item in approvals}) != len(approvals):
@@ -167,9 +175,10 @@ def plan_tailnet_bindings(
                 raise BindingPlanError("incumbent_port_unqualified")
             if incumbents[incumbent] != 1:
                 raise BindingPlanError("incumbent_port_conflict")
-            if incumbent in reserved:
+            expected_owner = OccupiedPortOwner(incumbent, approval.service, ingress.origin_port)
+            if incumbent in reserved and reserved_owner_by_port.get(incumbent) != expected_owner:
                 raise BindingPlanError("incumbent_port_reserved")
-            if owner_by_port.get(incumbent) != OccupiedPortOwner(incumbent, approval.service, ingress.origin_port):
+            if owner_by_port.get(incumbent) != expected_owner:
                 raise BindingPlanError("incumbent_owner_unqualified")
         selections.append((approval.service, ingress, paths))
 

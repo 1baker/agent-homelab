@@ -382,11 +382,14 @@ def prepare_policy_candidate(
     candidate: str | Path,
     *,
     approval: OptionAApproval,
+    expected_bindings: bytes | None,
 ) -> dict[str, Any]:
     """Prepare private candidate bytes without loading credentials or calling the provider."""
     binding_bytes = _private_read(bindings)
     if not SHA_RE.fullmatch(bindings_sha256) or _sha(binding_bytes) != bindings_sha256:
         raise PolicyError("BINDINGS_HASH_MISMATCH")
+    if binding_bytes != expected_bindings:
+        raise PolicyError("BINDINGS_RENDER_MISMATCH")
     baseline, manifest = _snapshot(snapshot)
     try:
         body = render_policy_candidate(baseline, decode_binding_record(binding_bytes), approval)
@@ -583,6 +586,7 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
     read.add_argument("--inventory", default="homelab.yaml")
     read.add_argument("--snapshot-dir", required=True)
     candidate = sub.add_parser("candidate", help="derive a private candidate from exact rendered bindings offline")
+    candidate.add_argument("--inventory", required=True)
     candidate.add_argument("--snapshot", required=True)
     candidate.add_argument("--bindings", required=True)
     candidate.add_argument("--bindings-sha256", required=True)
@@ -615,9 +619,13 @@ def run(args: argparse.Namespace) -> int:
         if args.tailscale_command == "enroll":
             result = enroll(args.credential_file)
         elif args.tailscale_command == "candidate":
+            from .render import validate_tailnet_bindings
+
             approval = read_option_a_approval(args.approval, args.approval_sha256)
+            expected_bindings = validate_tailnet_bindings(load_inventory(args.inventory), approval)
             result = prepare_policy_candidate(
-                args.snapshot, args.bindings, args.bindings_sha256, args.candidate, approval=approval,
+                args.snapshot, args.bindings, args.bindings_sha256, args.candidate,
+                approval=approval, expected_bindings=expected_bindings,
             )
         else:
             settings = Settings.from_inventory(args.inventory)
