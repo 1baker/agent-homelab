@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from . import tunnel_edge
-from .model import Inventory, edge_mode, topology_for
+from .model import Inventory, InventoryError, edge_mode, topology_for
+from .tailnet_binding_plan import ApprovedService, BindingPlanError, ObservedIngress, plan_tailnet_bindings
 
 TRAEFIK_IMAGE = "traefik:v3.7.8"
 
@@ -22,6 +25,7 @@ AUTHELIA_IMAGE = "authelia/authelia:4.39.20"
 
 
 def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, Any]:
+    binding_record = _tailnet_binding_record(inventory)
     target = Path(output_dir).expanduser().resolve()
     if target.exists():
         shutil.rmtree(target)
@@ -61,8 +65,50 @@ def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, 
         "source": inventory.path.name,
         "nodes": rendered_nodes,
     }
+    if binding_record is not None:
+        artifact = target / "tailnet-bindings.json"
+        with os.fdopen(os.open(artifact, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(binding_record)
+        manifest["tailnet_bindings_sha256"] = hashlib.sha256(binding_record).hexdigest()
     _write_text(target / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest
+
+
+def _tailnet_binding_record(inventory: Inventory) -> bytes | None:
+    """Render private planning evidence outside deployed node directories."""
+    plan = inventory.data.get("tailnet_binding_plan")
+    if plan is None:
+        return None
+    node = plan["node"]
+    if node not in inventory.nodes:
+        raise InventoryError("tailnet_node_unknown")
+    approved = tuple(ApprovedService(row["service"], tuple(row["paths"])) for row in plan["approved"])
+    if any(item.service not in inventory.services for item in approved):
+        raise InventoryError("approved_service_unknown")
+    observations = tuple(
+        ObservedIngress(**{**row, "paths": tuple(row["paths"])}) for row in plan["observed"]
+    )
+    declared_ports = {
+        entry["tailnet_https_port"]
+        for entry in inventory.nodes[node].get("edge", {}).get("entrypoints", {}).values()
+        if "tailnet_https_port" in entry
+    }
+    try:
+        bindings = plan_tailnet_bindings(
+            approved, observations, node=node, address=plan["address"], port_range=tuple(plan["port_range"]),
+            occupied_ports=plan["occupied_ports"], reserved_ports=declared_ports,
+        )
+    except BindingPlanError as exc:
+        raise InventoryError(str(exc)) from exc
+    record = {
+        "schema_version": 1,
+        "account": plan["account"],
+        "input_sha256": hashlib.sha256(
+            json.dumps({"plan": plan, "declared_ports": sorted(declared_ports)}, sort_keys=True).encode()
+        ).hexdigest(),
+        "bindings": [asdict(binding) for binding in bindings],
+    }
+    return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
 
 
 def _check_safety(node_name: str, static: dict[str, Any], dynamic: dict[str, Any]) -> None:

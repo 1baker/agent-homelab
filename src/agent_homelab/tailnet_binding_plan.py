@@ -67,6 +67,7 @@ def plan_tailnet_bindings(
     address: str,
     port_range: tuple[int, int],
     occupied_ports: Iterable[int],
+    reserved_ports: Iterable[int] = (),
 ) -> tuple[TailnetBinding, ...]:
     """Plan from complete observations for the selected node and its TCP ports.
 
@@ -80,8 +81,11 @@ def plan_tailnet_bindings(
     if not isinstance(address, str) or destination not in _TAILNET_IPV4:
         raise BindingPlanError("tailnet_address_invalid")
     lower, upper = port_range
-    ports = tuple(occupied_ports)
-    if not _port(lower) or not _port(upper) or lower > upper or any(not _port(port) for port in ports):
+    ports, reserved = tuple(occupied_ports), tuple(reserved_ports)
+    if (
+        not _port(lower) or not _port(upper) or lower > upper
+        or any(not _port(port) for port in (*ports, *reserved))
+    ):
         raise BindingPlanError("tailnet_ports_invalid")
     occupied = set(ports)
 
@@ -114,7 +118,7 @@ def plan_tailnet_bindings(
                 raise BindingPlanError("incumbent_port_conflict")
         selections.append((approval.service, ingress, paths))
 
-    unavailable = occupied | set(incumbents)
+    unavailable = occupied | set(reserved) | set(incumbents)
     free_ports = (port for port in range(lower, upper + 1) if port not in unavailable)
     bindings = []
     for service, ingress, paths in selections:

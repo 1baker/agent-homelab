@@ -1,6 +1,15 @@
+import hashlib
+import json
+import stat
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+import yaml
+
+from agent_homelab.model import InventoryError, load_inventory
+from agent_homelab.render import render_inventory
 from agent_homelab.tailnet_binding_plan import (
     ApprovedService,
     BindingPlanError,
@@ -68,7 +77,7 @@ class TailnetBindingPlanTests(TestCase):
     def test_refuses_unreported_or_colliding_incumbent(self):
         model, browser = self.observations
         with self.assertRaisesRegex(BindingPlanError, "incumbent_port_unqualified"):
-            self.plan(occupied_ports=(10443,))
+            self.plan(occupied_ports=(10443,), reserved_ports=(10444,))
         with self.assertRaisesRegex(BindingPlanError, "incumbent_port_conflict"):
             self.plan(observations=(replace(model, tailnet_port=10444), browser))
 
@@ -77,8 +86,82 @@ class TailnetBindingPlanTests(TestCase):
         with self.assertRaisesRegex(BindingPlanError, "ingress_origin_conflict"):
             self.plan(observations=(replace(model, origin_port=browser.origin_port), browser))
 
+    def test_skips_declared_ports_that_are_not_observed_as_occupied(self):
+        browser, model = self.plan(reserved_ports=(10445,))
+        self.assertEqual((browser.port, model.port), (10444, 10446))
+
     def test_refuses_outside_ipv4_tailnet_and_exhausted_ports(self):
         with self.assertRaisesRegex(BindingPlanError, "tailnet_address_invalid"):
             self.plan(address="192.0.2.10")
         with self.assertRaisesRegex(BindingPlanError, "tailnet_port_unavailable"):
             self.plan(occupied_ports=(10443, 10444, 10445, 10446))
+
+
+class TailnetInventoryRenderTests(TestCase):
+    def setUp(self):
+        self.example = yaml.safe_load((Path(__file__).parent / "fixtures" / "tunnel.yaml").read_text())
+        self.example["tailnet_binding_plan"] = {
+            "node": "edge",
+            "address": "100.64.1.10",
+            "account": "operator@example.net",
+            "port_range": [10443, 10446],
+            "occupied_ports": [10443],
+            "approved": [{"service": "browser", "paths": ["/", "/guacamole"]}],
+            "observed": [
+                {
+                    "service": "browser",
+                    "node": "edge",
+                    "origin_host": "127.0.0.1",
+                    "origin_port": 4100,
+                    "paths": ["/guacamole", "/"],
+                }
+            ],
+        }
+
+    def test_render_seals_bindings_outside_deployable_node_tree(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            inventory = root / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            output = root / "rendered"
+            manifest = render_inventory(load_inventory(inventory), output)
+            artifact = output / "tailnet-bindings.json"
+            content = artifact.read_bytes()
+            record = json.loads(content)
+            self.assertEqual(stat.S_IMODE(artifact.stat().st_mode), 0o600)
+            self.assertEqual(record["account"], "operator@example.net")
+            self.assertEqual(record["bindings"][0]["port"], 10444)
+            self.assertEqual(manifest["tailnet_bindings_sha256"], hashlib.sha256(content).hexdigest())
+            self.assertEqual(list((output / "nodes").rglob(artifact.name)), [])
+            del self.example["tailnet_binding_plan"]
+            inventory.write_text(yaml.safe_dump(self.example))
+            baseline = render_inventory(load_inventory(inventory), root / "baseline")
+            self.assertEqual(manifest["nodes"], baseline["nodes"])
+
+    def test_render_refuses_widened_route_before_touching_existing_output(self):
+        self.example["tailnet_binding_plan"]["observed"][0]["paths"].append("/unrelated")
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            inventory = root / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            output = root / "rendered"
+            output.mkdir()
+            prior = output / "prior"
+            prior.write_text("keep")
+            with self.assertRaisesRegex(InventoryError, "ingress_scope_mismatch"):
+                render_inventory(load_inventory(inventory), output)
+            self.assertEqual(prior.read_text(), "keep")
+
+    def test_rejects_wildcard_account_and_unknown_service(self):
+        plan = self.example["tailnet_binding_plan"]
+        with TemporaryDirectory() as scratch:
+            inventory = Path(scratch) / "inventory.yaml"
+            plan["account"] = "*"
+            inventory.write_text(yaml.safe_dump(self.example))
+            with self.assertRaises(InventoryError):
+                load_inventory(inventory)
+            plan["account"] = "operator@example.net"
+            plan["approved"][0]["service"] = "unknown"
+            inventory.write_text(yaml.safe_dump(self.example))
+            with self.assertRaisesRegex(InventoryError, "approved_service_unknown"):
+                render_inventory(load_inventory(inventory), Path(scratch) / "rendered")
