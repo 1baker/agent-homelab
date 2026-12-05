@@ -2,11 +2,33 @@
 
 ## Repo Context
 
-- Describe the product area, architecture boundaries, and canonical planning surfaces here.
+- Generate routing and login-protection configuration from service inventory. See [README.md](README.md) for the source and deployment boundaries.
 
 ## Repo-Specific Guidance
 
-- Add the exact build, test, deploy, and service-boundary rules this repo expects.
+- Use the checks in [CONTRIBUTING.md](CONTRIBUTING.md) and the relevant local policies for the changed surface.
+
+## Start and resume work
+
+Start with [STATUS.md](STATUS.md). GitHub Issues are disabled on this fork.
+Governed contributors track Agent Homelab work in the private work-tracker
+repository configured in their workspace. The current entry point is the
+legacy `ready:ops` queue. Confirm the ticket belongs to Agent Homelab and
+check its active claim, holds and eligibility before starting.
+
+At task start, resolve canonical work-tracker `main` to a commit SHA. Read
+`WORKFLOW.md` from that exact commit and record the SHA with the task. Use the
+pinned workflow for shared rules and the local policies below for this repo.
+
+On the legacy issue, use the **Current checkpoint** permalink if the issue
+declares one, or the latest verified owner checkpoint. Record the exact
+comment permalink and verify its owner, branch, head and worktree state before
+resuming. Once an enabled repo-local issue destination is verified, follow the
+pinned selector through the mixed migration. After recorded cutover, resume
+through the **Current checkpoint** permalink on the repo-local issue.
+
+Append dated completions to [STATUS.md](STATUS.md) at merge and close accepted
+work after readback.
 
 ## Policy Loading Contract
 
