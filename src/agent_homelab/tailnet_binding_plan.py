@@ -1,0 +1,125 @@
+"""Select private TCP destinations from owner-qualified inventory observations."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass
+from ipaddress import AddressValueError, IPv4Address, IPv4Network
+
+_TAILNET_IPV4 = IPv4Network("100.64.0.0/10")
+
+
+class BindingPlanError(ValueError):
+    """Refusal to derive bindings from the supplied inventory evidence."""
+
+
+@dataclass(frozen=True)
+class ApprovedService:
+    service: str
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ObservedIngress:
+    """One scoped origin, including the complete set of routes it serves."""
+
+    service: str
+    node: str
+    origin_host: str
+    origin_port: int
+    paths: tuple[str, ...]
+    tailnet_port: int | None = None
+
+
+@dataclass(frozen=True)
+class TailnetBinding:
+    service: str
+    node: str
+    address: str
+    port: int
+    origin_port: int
+    paths: tuple[str, ...]
+    protocol: str = "tcp"
+
+
+def _port(value: int) -> bool:
+    return type(value) is int and 1 <= value <= 65535
+
+
+def _paths(values: tuple[str, ...]) -> tuple[str, ...]:
+    if not values or any(
+        not isinstance(path, str) or not path.startswith("/") or "//" in path
+        or any(char in path for char in "%?#\\")
+        or any(not char.isascii() or char.isspace() or ord(char) < 32 or ord(char) == 127 for char in path)
+        or any(part in {".", ".."} for part in path.split("/"))
+        for path in values
+    ) or len(set(values)) != len(values):
+        raise BindingPlanError("ingress_paths_invalid")
+    return tuple(sorted(values))
+
+
+def plan_tailnet_bindings(
+    approved: Iterable[ApprovedService],
+    observations: Iterable[ObservedIngress],
+    *,
+    node: str,
+    address: str,
+    port_range: tuple[int, int],
+    occupied_ports: Iterable[int],
+) -> tuple[TailnetBinding, ...]:
+    """Plan from complete observations for the selected node and its TCP ports.
+
+    The inventory owner qualifies the node/address join and the route contents.
+    Port selection does not create an ingress or prove a network policy.
+    """
+    try:
+        destination = IPv4Address(address)
+    except AddressValueError:
+        raise BindingPlanError("tailnet_address_invalid") from None
+    if not isinstance(address, str) or destination not in _TAILNET_IPV4:
+        raise BindingPlanError("tailnet_address_invalid")
+    lower, upper = port_range
+    ports = tuple(occupied_ports)
+    if not _port(lower) or not _port(upper) or lower > upper or any(not _port(port) for port in ports):
+        raise BindingPlanError("tailnet_ports_invalid")
+    occupied = set(ports)
+
+    approvals = sorted(approved, key=lambda item: item.service)
+    if not approvals or len({item.service for item in approvals}) != len(approvals):
+        raise BindingPlanError("approved_services_invalid")
+    evidence = tuple(observations)
+    origins = Counter((item.node, item.origin_host, item.origin_port) for item in evidence)
+    incumbents = Counter(item.tailnet_port for item in evidence if item.node == node and item.tailnet_port is not None)
+
+    selections = []
+    for approval in approvals:
+        matches = [item for item in evidence if item.service == approval.service]
+        if len(matches) != 1:
+            raise BindingPlanError("ingress_missing_or_ambiguous")
+        ingress = matches[0]
+        paths = _paths(approval.paths)
+        if (
+            ingress.node != node or ingress.origin_host != "127.0.0.1" or not _port(ingress.origin_port)
+            or _paths(ingress.paths) != paths
+        ):
+            raise BindingPlanError("ingress_scope_mismatch")
+        if origins[(node, ingress.origin_host, ingress.origin_port)] != 1:
+            raise BindingPlanError("ingress_origin_conflict")
+        incumbent = ingress.tailnet_port
+        if incumbent is not None:
+            if not _port(incumbent) or incumbent not in occupied or not lower <= incumbent <= upper:
+                raise BindingPlanError("incumbent_port_unqualified")
+            if incumbents[incumbent] != 1:
+                raise BindingPlanError("incumbent_port_conflict")
+        selections.append((approval.service, ingress, paths))
+
+    unavailable = occupied | set(incumbents)
+    free_ports = (port for port in range(lower, upper + 1) if port not in unavailable)
+    bindings = []
+    for service, ingress, paths in selections:
+        port = ingress.tailnet_port if ingress.tailnet_port is not None else next(free_ports, None)
+        if port is None:
+            raise BindingPlanError("tailnet_port_unavailable")
+        bindings.append(TailnetBinding(service, node, str(destination), port, ingress.origin_port, paths))
+    return tuple(bindings)
