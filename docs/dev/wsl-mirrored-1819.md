@@ -135,3 +135,21 @@ A later owner launcher must bind the exact attempt and backup digests,
 qualify the private Windows directory and provide bounded operations with
 positive readback. Keep this supervisor outside WSL so it survives the
 guest shutdown. The live Windows bindings require exact-head review.
+
+### Per-target exposure evidence
+
+A post-switch verdict also requires the exact reviewed exposure matrix.
+Its SHA-256 must match the supervisor's scope binding. The version 1 matrix
+uses a `targets` mapping from opaque target identifiers to `tailnet`,
+`bastion`, or `private`. Every class must be present. Distinguish
+application paths even when they share one proxy port. Model unrelated
+proxy paths and control origins as private targets.
+
+The post-switch evidence uses an `exposure` object with one
+`allow` or `deny` observation per approved target from each of
+`approved_tailnet`, `bastion`, and `lan`. The collector must bind its
+actual vantage point and authenticate the positive application checks.
+The evaluator allows only each identity's corresponding target class.
+Unknown, missing or unexpected observations require rollback even if
+the aggregate service checks claim success. Keep actual endpoints in the
+private owner matrix.
