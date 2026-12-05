@@ -19,9 +19,9 @@ function Assert-Refuses([scriptblock]$Operation, [string]$Expected) {
 }
 
 $ownerRule = 'wsl-mirrored-cutover-fixture'
-$baseline = @{ Inbound = 'NotConfigured'; Rules = @{ 'existing-rule' = 'a' * 64 } }
-$candidate = @{ Inbound = 'Block'; Rules = @{ 'existing-rule' = 'a' * 64; $ownerRule = 'b' * 64 } }
-$current = @{ Inbound = 'Block'; Rules = $candidate.Rules.Clone() }
+$baseline = @{ Inbound = 'NotConfigured'; SettingsSha256 = 'e' * 64; Rules = @{ 'existing-rule' = 'a' * 64 } }
+$candidate = @{ Inbound = 'Block'; SettingsSha256 = 'e' * 64; Rules = @{ 'existing-rule' = 'a' * 64; $ownerRule = 'b' * 64 } }
+$current = @{ Inbound = 'Block'; SettingsSha256 = 'e' * 64; Rules = $candidate.Rules.Clone() }
 $calls = [System.Collections.Generic.List[string]]::new()
 $binding = @{
     Baseline = $baseline
@@ -39,6 +39,11 @@ $binding = @{
         $current.Inbound = $Action
     }
 }
+
+$candidate.SettingsSha256 = 'f' * 64
+Assert-Refuses { Restore-WslMirroredFirewall @binding } 'candidate modified non-inbound firewall settings'
+Assert-Equal $calls.Count 0
+$candidate.SettingsSha256 = 'e' * 64
 
 $current.Rules['unexpected'] = 'c' * 64
 Assert-Refuses { Restore-WslMirroredFirewall @binding } 'active rollback input differs from the reviewed candidate'

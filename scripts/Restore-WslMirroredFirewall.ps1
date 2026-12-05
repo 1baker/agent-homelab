@@ -4,7 +4,8 @@ Set-StrictMode -Version Latest
 function Assert-WslPolicySnapshot {
     param([System.Collections.IDictionary]$snapshot)
     if ($null -eq $snapshot -or $snapshot.Inbound -cnotin @('NotConfigured', 'Allow', 'Block') -or
-        $snapshot.Rules -isnot [System.Collections.IDictionary]) {
+        $snapshot.Rules -isnot [System.Collections.IDictionary] -or
+        $snapshot.SettingsSha256 -cnotmatch '^[a-f0-9]{64}$') {
         throw 'invalid firewall snapshot'
     }
     foreach ($name in $snapshot.Rules.Keys) {
@@ -20,7 +21,8 @@ function Test-WslPolicySnapshot {
         [System.Collections.IDictionary]$Actual
     )
     Assert-WslPolicySnapshot $Actual
-    if ($Expected.Inbound -cne $Actual.Inbound -or $Expected.Rules.Count -ne $Actual.Rules.Count) {
+    if ($Expected.Inbound -cne $Actual.Inbound -or $Expected.SettingsSha256 -cne $Actual.SettingsSha256 -or
+        $Expected.Rules.Count -ne $Actual.Rules.Count) {
         return $false
     }
     foreach ($name in $Expected.Rules.Keys) {
@@ -44,6 +46,9 @@ function Restore-WslMirroredFirewall {
 
     Assert-WslPolicySnapshot $Baseline
     Assert-WslPolicySnapshot $Candidate
+    if ($Candidate.SettingsSha256 -cne $Baseline.SettingsSha256) {
+        throw 'candidate modified non-inbound firewall settings'
+    }
     $owned = @{}
     foreach ($name in $OwnedRules) {
         if ($name -cnotmatch '^wsl-mirrored-cutover-[a-z0-9-]+$' -or $owned.Contains($name) -or

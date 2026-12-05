@@ -200,3 +200,11 @@ still needs qualified local-store bindings, a reviewed fingerprint
 implementation covering all actionable rule fields, and an effective
 policy readback that includes host and managed policy precedence. This
 binding inherits the supervisor's once-only rollback reservation.
+
+The WSL policy fingerprint collector reads the persistent and effective
+Hyper-V stores separately. It binds the WSL creator identity, keeps a
+separate fingerprint of non-inbound settings, and normalizes rule
+property order and address and port lists. Enforcement counters and
+store provenance are excluded from the rule fingerprint. Inbound-default
+enumeration and fingerprints are inputs to owner verification. Preserve
+the effective-store readback as a separate gate before any shutdown.
