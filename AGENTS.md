@@ -10,16 +10,25 @@
 
 ## Start and resume work
 
-Start with [STATUS.md](STATUS.md) and [the repository issues](https://github.com/1baker/agent-homelab/issues). Open the owning issue for scope, current claim and acceptance checks.
+Start with [STATUS.md](STATUS.md). GitHub Issues are disabled on this fork.
+Governed contributors track Agent Homelab work in the private work-tracker
+repository configured in their workspace. The current entry point is the
+legacy `ready:ops` queue. Confirm the ticket belongs to Agent Homelab and
+check its active claim, holds and eligibility before starting.
 
-If your contributor environment has a shared workflow, record its exact
-task-start commit and follow its pinned rules. Use the local policies below
-for this repository.
+At task start, resolve canonical work-tracker `main` to a commit SHA. Read
+`WORKFLOW.md` from that exact commit and record the SHA with the task. Use the
+pinned workflow for shared rules and the local policies below for this repo.
 
-Before cutover, use the latest owner checkpoint on the existing issue.
-After cutover, follow **Current checkpoint** in the issue body. Verify the
-branch, exact head and worktree state before resuming. Update
-[STATUS.md](STATUS.md) at merge and close accepted work after readback.
+On the legacy issue, use the **Current checkpoint** permalink if the issue
+declares one, or the latest verified owner checkpoint. Record the exact
+comment permalink and verify its owner, branch, head and worktree state before
+resuming. Once an enabled repo-local issue destination is verified, follow the
+pinned selector through the mixed migration. After recorded cutover, resume
+through the **Current checkpoint** permalink on the repo-local issue.
+
+Append dated completions to [STATUS.md](STATUS.md) at merge and close accepted
+work after readback.
 
 ## Policy Loading Contract
 

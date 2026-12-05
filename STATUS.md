@@ -11,11 +11,17 @@ Append dated completion entries at merge. Keep task state and acceptance evidenc
 
 ## In progress
 
-- Follow the owner checkpoint on the selected [open repository issue](https://github.com/1baker/agent-homelab/issues?q=is%3Aissue+is%3Aopen). After a recorded cutover, use the issue body's **Current checkpoint** permalink. Verify the claim before resuming.
+- GitHub Issues are disabled here. In the configured private work-tracker,
+  follow the active Agent Homelab issue's **Current checkpoint** permalink.
+  If a legacy issue has no explicit pointer, use its latest verified owner
+  checkpoint. Keep live claim and progress details in the issue.
 
 ## Next
 
-- Start from [open repo-local ready work](https://github.com/1baker/agent-homelab/issues?q=is%3Aissue+is%3Aopen+label%3A%22ready-for-agent%22+label%3A%22tab%3Aops%22) where the scoped workflow uses those labels. Before cutover, check the legacy selector defined in your pinned contributor workflow as well. Apply current priority, owner and capacity checks before claiming.
+- In work-tracker, check the open legacy `ready:ops` queue. Confirm Agent
+  Homelab owns the scope, then apply the pinned workflow's priority, hold and
+  capacity rules. Use repo-local selection only when the issue destination is
+  enabled and verified, and keep the legacy branch until recorded cutover.
 
 ## Blocked
 
