@@ -1,0 +1,54 @@
+# Fixed operation bridge for a reviewed Windows supervisor. JSON input is private.
+[CmdletBinding()]
+param(
+    [ValidateSet('restore-config', 'restore-firewall', 'verify-settings', 'shutdown-wsl')]
+    [string]$Operation
+)
+
+Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'Get-WslMirroredRecoveryOperations.ps1')
+
+function ConvertTo-WslRecoveryMap {
+    param($Value)
+
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $result = @{}
+        foreach ($property in $Value.PSObject.Properties) {
+            $result[$property.Name] = ConvertTo-WslRecoveryMap $property.Value
+        }
+        return $result
+    }
+    if ($Value -is [Array]) {
+        return ,@($Value | ForEach-Object { ConvertTo-WslRecoveryMap $_ })
+    }
+    return $Value
+}
+
+function Invoke-WslRecoveryStep {
+    param([string]$Name, [string]$Json)
+
+    if ([string]::IsNullOrWhiteSpace($Json) -or $Json.Length -gt 131072) {
+        throw 'invalid recovery binding length'
+    }
+    $binding = ConvertTo-WslRecoveryMap (ConvertFrom-Json -InputObject $Json -ErrorAction Stop)
+    if ($binding -isnot [System.Collections.IDictionary]) {
+        throw 'invalid recovery binding shape'
+    }
+    return (Invoke-WslMirroredRecoveryOperation -Operation $Name -Binding $binding) -eq $true
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    try {
+        $chars = New-Object char[] 131073
+        $count = [Console]::In.ReadBlock($chars, 0, $chars.Length)
+        $bindingJson = [string]::new($chars, 0, $count)
+        if (Invoke-WslRecoveryStep -Name $Operation -Json $bindingJson) {
+            [Console]::Out.WriteLine('{"status":"verified"}')
+            exit 0
+        }
+    } catch {
+        # Avoid leaking owner paths or policy values into task-facing stderr.
+    }
+    [Console]::Out.WriteLine('{"status":"operation_failed_or_uncertain"}')
+    exit 1
+}

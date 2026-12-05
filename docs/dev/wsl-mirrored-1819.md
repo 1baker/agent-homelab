@@ -257,3 +257,14 @@ Keep this binding behind the approved supervisor. The caller supplies
 the validated packet, private state directory, bounded subprocess
 execution and independent post-recovery baseline proof. The Windows
 callback fixture uses stub operations and makes no host changes.
+
+### Windows callback transport
+
+The Python supervisor builds callbacks around one fixed PowerShell
+bridge. It passes a bounded private JSON binding on stdin and sends a
+fixed operation name. PowerShell emits a short verified or uncertain
+reply. The caller treats deadline expiry, unexpected output and nonzero
+exit status as uncertain. The once-only supervisor retains custody after
+uncertainty and does not repeat the callback. Post-recovery validation is
+a separate owner-bound callback. Fixtures exercise both sides with the
+actual Windows mutation callbacks stubbed.

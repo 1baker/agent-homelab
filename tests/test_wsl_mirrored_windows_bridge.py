@@ -1,0 +1,58 @@
+"""Fixture-only supervisor bridge tests with no host subprocesses."""
+
+import json
+import runpy
+import subprocess
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/wsl-mirrored-windows-bridge.py"
+BRIDGE = runpy.run_path(str(SCRIPT))["make_windows_operations"]
+SYSTEM_ROOT = Path(__file__).resolve().parent / "fixture-system"
+
+
+class WindowsBridgeTests(unittest.TestCase):
+    def test_fixed_script_owner_payload_and_distinct_readback(self):
+        calls = []
+        binding = {"fixture": "value"}
+        def run(argv, **options):
+            calls.append((argv, options))
+            return subprocess.CompletedProcess(argv, 0, b'{"status":"verified"}\r\n')
+
+        operations = BRIDGE(binding, lambda: True, system_root=SYSTEM_ROOT, run=run)
+        self.assertTrue(operations.restore_wsl_config())
+        self.assertTrue(operations.restore_firewall())
+        self.assertTrue(operations.verify_restored_settings())
+        self.assertTrue(operations.shutdown_wsl())
+        self.assertTrue(operations.verify_recovered_baseline())
+        self.assertEqual(
+            [argv[-1] for argv, _ in calls],
+            ["restore-config", "restore-firewall", "verify-settings", "shutdown-wsl"],
+        )
+        for argv, options in calls:
+            self.assertEqual(Path(argv[0]), SYSTEM_ROOT / "System32/WindowsPowerShell/v1.0/powershell.exe")
+            self.assertTrue(argv[-3].endswith("Invoke-WslMirroredRecoveryStep.ps1"))
+            self.assertEqual(json.loads(options["input"]), binding)
+            self.assertEqual(options["timeout"], 30)
+            self.assertNotIn("value", argv)
+
+    def test_uncertain_result_does_not_dispatch_again(self):
+        for returncode, stdout in (
+            (1, b'{"status":"verified"}'), (0, b'warning\n{"status":"verified"}'),
+        ):
+            with self.subTest(returncode=returncode, stdout=stdout):
+                calls = []
+                def run(argv, **options):
+                    calls.append(argv)
+                    return subprocess.CompletedProcess(argv, returncode, stdout)
+
+                operations = BRIDGE({}, lambda: False, system_root=SYSTEM_ROOT, run=run)
+                self.assertFalse(operations.shutdown_wsl())
+                self.assertEqual(len(calls), 1)
+
+    def test_timeout_reports_uncertainty(self):
+        def timeout(argv, **options):
+            raise subprocess.TimeoutExpired(argv, options["timeout"])
+
+        operations = BRIDGE({}, lambda: False, system_root=SYSTEM_ROOT, run=timeout)
+        self.assertFalse(operations.shutdown_wsl())
