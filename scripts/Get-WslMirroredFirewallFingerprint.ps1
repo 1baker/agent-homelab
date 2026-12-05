@@ -29,6 +29,28 @@ function Get-WslPolicyHash {
     }
 }
 
+function Get-WslFirewallRuleHash {
+    param([System.Collections.IDictionary]$Rule)
+
+    $config = @{}
+    foreach ($key in $rule.Keys) {
+        if ($key -cnotin @('EnforcementStatus', 'PortStatuses', 'PolicyStoreSourceType')) {
+            $config[$key] = $rule[$key]
+        }
+    }
+    Get-WslPolicyHash $config
+}
+
+function Convert-WslFirewallCimRule {
+    param($Rule)
+
+    $fields = @{}
+    foreach ($property in $Rule.CimInstanceProperties) {
+        $fields[$property.Name] = $property.Value
+    }
+    return $fields
+}
+
 function New-WslFirewallFingerprint {
     param(
         [Parameter(Mandatory)][int]$DefaultInboundAction,
@@ -45,13 +67,7 @@ function New-WslFirewallFingerprint {
             [string]::IsNullOrWhiteSpace($rule.InstanceID) -or $fingerprints.Contains($rule.InstanceID)) {
             throw 'unexpected WSL firewall rule identity'
         }
-        $config = @{}
-        foreach ($key in $rule.Keys) {
-            if ($key -cnotin @('EnforcementStatus', 'PortStatuses', 'PolicyStoreSourceType')) {
-                $config[$key] = $rule[$key]
-            }
-        }
-        $fingerprints[$rule.InstanceID] = Get-WslPolicyHash $config
+        $fingerprints[$rule.InstanceID] = Get-WslFirewallRuleHash $rule
     }
     [ordered]@{
         Inbound = $inbound[$DefaultInboundAction]
@@ -77,13 +93,7 @@ function Get-WslMirroredFirewallFingerprint {
 
     $rules = @(
         Get-NetFirewallHyperVRule -VMCreatorId $script:WslCreatorId -PolicyStore $PolicyStore -ErrorAction Stop |
-            ForEach-Object {
-                $fields = @{}
-                foreach ($property in $_.CimInstanceProperties) {
-                    $fields[$property.Name] = $property.Value
-                }
-                $fields
-            }
+            ForEach-Object { Convert-WslFirewallCimRule $_ }
     )
     New-WslFirewallFingerprint -DefaultInboundAction $settings[0].DefaultInboundAction -OtherSettings $otherSettings -Rules $rules
 }

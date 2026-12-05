@@ -73,4 +73,36 @@ Assert-Equal $result.Status 'restored'
 Assert-Equal $result.RemovedOwnedRules 1
 Assert-Equal ($calls -join ',') "remove:$ownerRule,inbound:NotConfigured"
 Assert-Equal $current.Rules['existing-rule'] ('a' * 64)
+$calls.Clear()
+$secondRule = 'wsl-mirrored-cutover-fixture-second'
+$candidate.Rules[$secondRule] = 'c' * 64
+$current.Inbound = 'Block'
+$current.Rules = $candidate.Rules.Clone()
+$drift = $binding.Clone()
+$drift.OwnedRules = @($ownerRule, $secondRule)
+$drift.RemoveOwnedRule = {
+    param($Name, $Fingerprint)
+    Assert-Equal $Fingerprint ('b' * 64)
+    $calls.Add("remove:$Name")
+    $current.Rules.Remove($Name)
+    $current.Rules[$secondRule] = 'f' * 64
+}
+Assert-Refuses { Restore-WslMirroredFirewall @drift } 'firewall preimage drifted before rule removal'
+Assert-Equal ($calls -join ',') "remove:$ownerRule"
+Assert-Equal $current.Rules[$secondRule] ('f' * 64)
+
+$calls.Clear()
+$candidate.Rules.Remove($secondRule)
+$current.Inbound = 'Block'
+$current.Rules = $candidate.Rules.Clone()
+$drift = $binding.Clone()
+$drift.RemoveOwnedRule = {
+    param($Name)
+    $calls.Add("remove:$Name")
+    $current.Rules.Remove($Name)
+    $current.Inbound = 'Allow'
+}
+Assert-Refuses { Restore-WslMirroredFirewall @drift } 'firewall preimage drifted before inbound default restore'
+Assert-Equal ($calls -join ',') "remove:$ownerRule"
+Assert-Equal $current.Inbound 'Allow'
 Write-Output 'Firewall restore fixture passed'

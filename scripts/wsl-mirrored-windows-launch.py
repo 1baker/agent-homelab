@@ -50,12 +50,13 @@ def native_system_directory():
     return directory
 
 
-def read_owner(system_directory):
+def read_owner(system_directory, *, run=subprocess.run):
     powershell = BRIDGE["native_powershell"](system_directory)
-    result = subprocess.run(
+    result = run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-File",
          str(SCRIPTS / "Invoke-WslMirroredRecoveryStep.ps1"), "-Operation", "identify-owner"],
         capture_output=True, check=True, timeout=15,
+        **BRIDGE["native_powershell_options"](system_directory),
     )
     return CHECKLIST["load_object"](result.stdout)
 
@@ -199,7 +200,10 @@ def launch(request_path, request_sha256, *, armed, system_directory, get_owner=r
 
             def recovered():
                 deadline = shutdown_completed + request["recovery_proof_seconds"]
-                boot_witness = CHECKLIST["load_object"](bridge.restart_wsl())
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    return False
+                boot_witness = CHECKLIST["load_object"](bridge.restart_wsl(remaining))
                 verified_at = clock()
                 boot = _guest_boot({"boot": boot_witness["Boot"], "windows_boot": post_boot}, post_boot)
                 uptime = boot_witness.get("Uptime")

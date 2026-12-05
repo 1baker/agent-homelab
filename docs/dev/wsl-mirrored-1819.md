@@ -159,8 +159,12 @@ absences, guest-local transport, and each production and DEV reverse
 relay. Every other known shared-proxy path and current transient listener
 from the protected inventory gets a distinct target before review.
 Keep the existing Windows tailnet download route separate from the new
-phone allowlist. The owner requalifies the role and endpoint bindings when
-the underlying inventory moves.
+phone allowlist. The new authenticated routes are exactly the dashboard,
+viewer, screenshot UI and Ollama. The retained download is the only
+retained positive. Each Bastion positive is a named approved relay.
+Additional inventory roles may be private or absent, and cannot extend
+access. The owner requalifies the role and endpoint bindings when the
+underlying inventory moves.
 
 For each target, pin a digest of its private endpoint record, including
 logical host, transport, address, port and route or Unix path as applicable.
@@ -277,7 +281,9 @@ back restored bytes.
 
 Read and validate both config operands and both firewall stores, including
 the reviewed rule delta, before replacing anything. Recheck the firewall
-before config replacement and recheck each operand before its own effect.
+before config replacement. Check the expected intermediate persistent
+snapshot before each rule or default write, and validate the exact native
+rule fingerprint immediately before removal.
 Before requesting shutdown or restarting, confirm restored config and
 firewall readback. A callback failure stays in the once-only reservation
 and requires the owner to reconcile the partial or uncertain outcome.
@@ -286,7 +292,10 @@ and requires the owner to reconcile the partial or uncertain outcome.
 
 The launcher resolves native System32 through the Windows API before the
 first PowerShell identity query. The identity query and all callbacks use
-that same native PowerShell path. The bridge carries a bounded private JSON
+the same native PowerShell path and use a minimal child environment rooted
+at System32. The bridge disables discovery and imports only the required
+module manifests from the native PowerShell module directory. The bridge
+carries a bounded private JSON
 binding through stdin and uses one fixed operation name per callback.
 Timeout, unexpected output or nonzero exit remains uncertain.
 
@@ -309,7 +318,9 @@ writes `post-switch-witness.json`; the service collector supplies
 retain mirrored mode.
 
 On rollback the native actor shuts WSL down, confirms success, then starts
-only the selected distro through the Windows system WSL command. It reads
+only the selected distro through the Windows system WSL command if the
+reviewed window still has time remaining. The restart subprocess receives
+the lesser of that remaining time and its normal callback limit. It reads
 the new guest's kernel boot ID and uptime directly through that invocation.
 An old boot, an uptime predating confirmed shutdown or a failed start leaves
 the reservation for manual recovery. The launcher's new per-attempt

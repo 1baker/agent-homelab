@@ -173,3 +173,16 @@ class ChecklistTests(unittest.TestCase):
                 proof = vantage["targets"]["browser-viewer"] if field == "targets" else vantage
                 proof[key] = value
                 self.assertEqual(self.evaluate("post-switch", evidence)[0], 1)
+
+    def test_extra_matched_inventory_role_can_only_be_denied(self):
+        role = {**TARGETS["browser-viewer"], "endpoint_sha256": "9" * 64}
+        for lane in ("authenticated", "retained", "bastion", "private"):
+            with self.subTest(lane=lane):
+                targets = {**TARGETS, "additional-inventory": {**role, "lane": lane}}
+                matrix = json.dumps({**MATRIX_OBJECT, "targets": targets}).encode()
+                digest = hashlib.sha256(matrix).hexdigest()
+                if lane == "private":
+                    self.assertEqual(CHECKLIST["decode_exposure_targets"](matrix, digest)["targets"], targets)
+                else:
+                    with self.assertRaisesRegex(ValueError, "invalid reviewed exposure target"):
+                        CHECKLIST["decode_exposure_targets"](matrix, digest)

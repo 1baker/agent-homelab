@@ -75,10 +75,21 @@ function Restore-WslMirroredFirewall {
 
     Assert-WslFirewallRollbackPreimage $Baseline $Candidate $OwnedRules (& $ReadPolicy)
 
+    $expected = @{ Inbound = $Candidate.Inbound; SettingsSha256 = $Candidate.SettingsSha256; Rules = @{} }
+    foreach ($name in $Candidate.Rules.Keys) {
+        $expected.Rules[$name] = $Candidate.Rules[$name]
+    }
     foreach ($name in $OwnedRules) {
-        & $RemoveOwnedRule $name | Out-Null
+        if (-not (Test-WslPolicySnapshot $expected (& $ReadPolicy))) {
+            throw 'firewall preimage drifted before rule removal'
+        }
+        & $RemoveOwnedRule $name $expected.Rules[$name] | Out-Null
+        $expected.Rules.Remove($name)
     }
     if ($Candidate.Inbound -cne $Baseline.Inbound) {
+        if (-not (Test-WslPolicySnapshot $expected (& $ReadPolicy))) {
+            throw 'firewall preimage drifted before inbound default restore'
+        }
         & $SetInboundDefault $Baseline.Inbound | Out-Null
     }
 

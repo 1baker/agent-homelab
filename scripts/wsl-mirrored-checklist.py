@@ -115,6 +115,7 @@ def decode_exposure_targets(raw, scope_sha256):
             or any(type(supported) is not bool for supported in target["families"].values())
             or any(target["families"].values()) == (target["transport"] == "unix")
             or (name in REQUIRED_TARGETS and (target["lane"], target["transport"]) != REQUIRED_TARGETS[name])
+            or (name not in REQUIRED_TARGETS and target["lane"] not in {"private", "absent"})
         ):
             raise ValueError("invalid reviewed exposure target")
     if len({target["endpoint_sha256"] for target in targets.values()}) != len(targets):

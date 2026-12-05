@@ -20,14 +20,17 @@ $ruleName = 'wsl-mirrored-cutover-fixture'
 $matchCreator = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'
 $exactCreator = $matchCreator
 $restoredEffective = $true
+$ruleAction = 'Block'
+$ruleFields = @{ InstanceID = $ruleName; VMCreatorId = $matchCreator; Action = $ruleAction }
+$ruleSha = Get-WslFirewallRuleHash $ruleFields
 $before = @{
     PersistentStore = @{ Inbound = 'NotConfigured'; SettingsSha256 = 'a' * 64; Rules = @{} }
     ActiveStore = @{ Inbound = 'Block'; SettingsSha256 = 'a' * 64; Rules = @{ 'managed-rule' = 'b' * 64 } }
 }
 $after = @{
-    PersistentStore = @{ Inbound = 'Block'; SettingsSha256 = 'a' * 64; Rules = @{ $ruleName = 'c' * 64 } }
+    PersistentStore = @{ Inbound = 'Block'; SettingsSha256 = 'a' * 64; Rules = @{ $ruleName = $ruleSha } }
     ActiveStore = @{ Inbound = 'Block'; SettingsSha256 = 'a' * 64
-                     Rules = @{ 'managed-rule' = 'b' * 64; $ruleName = 'c' * 64 } }
+                     Rules = @{ 'managed-rule' = 'b' * 64; $ruleName = $ruleSha } }
 }
 $current = @{
     PersistentStore = @{ Inbound = 'Block'; SettingsSha256 = 'a' * 64; Rules = $after.PersistentStore.Rules.Clone() }
@@ -44,7 +47,15 @@ function Get-NetFirewallHyperVRule {
     param($PolicyStore, $Name, $ErrorAction)
     Assert-Equal $PolicyStore 'PersistentStore'
     Assert-Equal $Name $ruleName
-    [pscustomobject]@{ InstanceID = $Name; VMCreatorId = $exactCreator }
+    [pscustomobject]@{
+        InstanceID = $Name
+        VMCreatorId = $exactCreator
+        CimInstanceProperties = @(
+            @{ Name = 'InstanceID'; Value = $Name }
+            @{ Name = 'VMCreatorId'; Value = $exactCreator }
+            @{ Name = 'Action'; Value = $ruleAction }
+        )
+    }
 }
 
 function Remove-NetFirewallHyperVRule {
@@ -77,6 +88,13 @@ Assert-Refuses {
 Assert-Equal $calls.Count 0
 $exactCreator = $matchCreator
 
+$ruleAction = 'Allow'
+Assert-Refuses {
+    Restore-WslMirroredFirewallNative $before $after @($ruleName)
+} 'reviewed firewall rule fingerprint changed'
+Assert-Equal $calls.Count 0
+$ruleAction = 'Block'
+
 $restoredEffective = $false
 Assert-Refuses {
     Restore-WslMirroredFirewallNative $before $after @($ruleName)
@@ -85,7 +103,7 @@ Assert-Equal ($calls -join ',') "remove:$ruleName,inbound:NotConfigured"
 
 $calls.Clear()
 $current.PersistentStore.Inbound = 'Block'
-$current.PersistentStore.Rules[$ruleName] = 'c' * 64
+$current.PersistentStore.Rules[$ruleName] = $ruleSha
 $restoredEffective = $true
 $result = Restore-WslMirroredFirewallNative $before $after @($ruleName)
 Assert-Equal $result.Status 'restored'

@@ -4,12 +4,16 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Restore-WslMirroredFirewall.ps1')
 
 function Get-WslOwnedFirewallRule {
-    param([string]$Name)
+    param([string]$Name, [string]$ExpectedFingerprint)
 
     $rules = @(Get-NetFirewallHyperVRule -PolicyStore PersistentStore -Name $Name -ErrorAction Stop)
     if ($rules.Count -ne 1 -or $rules[0].InstanceID -ine $Name -or
         $rules[0].VMCreatorId -ine $script:WslCreatorId) {
         throw 'reviewed WSL rule no longer has an exact local identity'
+    }
+    $fields = Convert-WslFirewallCimRule $rules[0]
+    if ((Get-WslFirewallRuleHash $fields) -cne $ExpectedFingerprint) {
+        throw 'reviewed firewall rule fingerprint changed'
     }
     return $rules[0]
 }
@@ -30,7 +34,7 @@ function Assert-WslMirroredFirewallPreflight {
         Get-WslMirroredFirewallFingerprint -PolicyStore PersistentStore
     )
     foreach ($name in $OwnedRules) {
-        Get-WslOwnedFirewallRule $name | Out-Null
+        Get-WslOwnedFirewallRule $name $Candidate.PersistentStore.Rules[$name] | Out-Null
     }
 }
 
@@ -49,8 +53,8 @@ function Restore-WslMirroredFirewallNative {
         OwnedRules = $OwnedRules
         ReadPolicy = { Get-WslMirroredFirewallFingerprint -PolicyStore PersistentStore }
         RemoveOwnedRule = {
-            param($Name)
-            $rule = Get-WslOwnedFirewallRule $Name
+            param($Name, $ExpectedFingerprint)
+            $rule = Get-WslOwnedFirewallRule $Name $ExpectedFingerprint
             Remove-NetFirewallHyperVRule -InputObject $rule -Confirm:$false -ErrorAction Stop
         }
         SetInboundDefault = {

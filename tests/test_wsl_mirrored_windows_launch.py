@@ -2,11 +2,14 @@
 
 import hashlib
 import json
+import os
 import runpy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 MODULE = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/wsl-mirrored-windows-launch.py"))
 OLD = "2026-01-01T00:00:00.0000000Z"
@@ -35,6 +38,7 @@ class WindowsLaunchTests(unittest.TestCase):
         self.proof = True
         self.stale_proof = False
         self.fail_shutdown = False
+        self.expire_recovery = False
         self.witnessed_boot = RECOVERED
         self.uptime = "0.50"
         self.collector = b"# reviewed collector fixture"
@@ -98,7 +102,8 @@ class WindowsLaunchTests(unittest.TestCase):
             self.now += 6
             return not self.fail_shutdown
 
-        def restart():
+        def restart(remaining):
+            self.assertEqual(remaining, 4)
             self.calls.append("restart")
             self.now += 1
             return json.dumps({"Boot": self.witnessed_boot, "Uptime": self.uptime}).encode()
@@ -136,10 +141,17 @@ class WindowsLaunchTests(unittest.TestCase):
         def pause(seconds):
             self.now += seconds
 
+        def clock():
+            if self.expire_recovery and self.calls and self.calls[-1] == "shutdown":
+                value = self.now
+                self.now += 5
+                return value
+            return self.now
+
         return MODULE["launch"](
             self.request, self.request_sha256, armed=armed, system_directory=self.root,
             get_owner=lambda _: self.identity, make_bridge=self.bridge, collect_recovery=self.collect_recovery,
-            clock=lambda: self.now, pause=pause,
+            clock=clock, pause=pause,
         )
 
     def test_missing_wsl_boot_uses_windows_identity_and_fresh_recovery_proof(self):
@@ -210,3 +222,20 @@ class WindowsLaunchTests(unittest.TestCase):
         (self.root / "recovery-collector.py").write_bytes(b"unreviewed collector")
         self.assertEqual(self.invoke()["stage"], "owner_request_refused")
         self.assertEqual(self.calls, [])
+
+    def test_expired_recovery_budget_does_not_dispatch_restart(self):
+        self.expire_recovery = True
+        self.assertEqual(self.invoke()["stage"], "verify_recovered_baseline")
+        self.assertNotIn("restart", self.calls)
+        self.assertNotIn("collector", self.calls)
+
+    def test_identity_query_uses_only_native_module_environment(self):
+        result = subprocess.CompletedProcess([], 0, json.dumps(self.identity).encode())
+        run = Mock(return_value=result)
+        with patch.dict(os.environ, {"PSModulePath": "untrusted", "SystemRoot": "untrusted"}):
+            self.assertEqual(MODULE["read_owner"](self.root, run=run), self.identity)
+        argv, options = run.call_args
+        self.assertEqual(Path(argv[0][0]), self.root / "WindowsPowerShell/v1.0/powershell.exe")
+        self.assertEqual(options["cwd"], self.root)
+        self.assertEqual(options["env"]["PSModulePath"], str(self.root / "WindowsPowerShell/v1.0/Modules"))
+        self.assertNotIn("untrusted", options["env"].values())

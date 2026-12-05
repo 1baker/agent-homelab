@@ -5,6 +5,24 @@ param(
     [string]$Operation
 )
 
+if ($MyInvocation.InvocationName -ne '.') {
+    try {
+        # Windows PowerShell can augment PSModulePath while starting. Reset it before cmdlet use.
+        $PSModuleAutoLoadingPreference = 'None'
+        $moduleRoot = [IO.Path]::Combine($PSHOME, 'Modules')
+        $env:PSModulePath = $moduleRoot
+        $requiredModules = @('Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Utility', 'CimCmdlets')
+        if ($Operation -cne 'identify-owner') { $requiredModules += 'NetSecurity' }
+        foreach ($module in $requiredModules) {
+            $manifest = [IO.Path]::Combine($moduleRoot, $module, ($module + '.psd1'))
+            Import-Module -Name $manifest -ErrorAction Stop
+        }
+    } catch {
+        [Console]::Out.WriteLine('{"status":"native_module_unavailable"}')
+        exit 1
+    }
+}
+
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Get-WslMirroredRecoveryOperations.ps1')
 
