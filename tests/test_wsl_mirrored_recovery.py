@@ -12,7 +12,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/wsl-mirrored-recovery.py
 MODULE = runpy.run_path(str(SCRIPT))
 FIRST_BOOT = "11111111-1111-4111-8111-111111111111"
 SECOND_BOOT = "22222222-2222-4222-8222-222222222222"
-TARGETS = {"phone-ui": "tailnet", "private-control": "private", "existing-relay": "bastion"}
+FIXTURE = runpy.run_path(str(Path(__file__).with_name("test_wsl_mirrored_checklist.py")))
 
 
 def digest(data):
@@ -29,7 +29,7 @@ class RecoveryCompositionTests(unittest.TestCase):
             "config_candidate": b"[wsl2]\nnetworkingMode=mirrored\n",
             "firewall_baseline": b"{}",
             "firewall_candidate": b"{}",
-            "exposure_matrix": json.dumps({"schema": 1, "targets": TARGETS}).encode(),
+            "exposure_matrix": FIXTURE["MATRIX"],
         }
         scope = digest(self.artifacts["exposure_matrix"])
         refs = {}
@@ -44,13 +44,13 @@ class RecoveryCompositionTests(unittest.TestCase):
         }).encode())
         self.context = MODULE["RecoveryContext"](
             packet, digest(packet.read_bytes()), "fixture-attempt", FIRST_BOOT, SECOND_BOOT,
-            scope, "fixture-guest", self.state, 100, 120, 115,
+            scope, "fixture-guest", self.state, 100, 120, 115, "a" * 64,
         )
         self.calls = []
 
     def operations(self, artifacts):
         self.assertEqual(artifacts, self.artifacts)
-        stages = ("config", "firewall", "settings", "shutdown", "baseline")
+        stages = ("preflight", "config", "firewall", "settings", "shutdown", "baseline")
         def action(stage):
             def run():
                 self.calls.append(stage)
@@ -60,12 +60,9 @@ class RecoveryCompositionTests(unittest.TestCase):
         return MODULE["ROLLBACK"]["RecoveryOperations"](*(action(stage) for stage in stages))
 
     def evidence(self, *, denied_phone=False):
-        observations = {
-            source: {target: "allow" if route == lane else "deny" for target, route in TARGETS.items()}
-            for source, lane in MODULE["CHECKLIST"]["EXPOSURE_SOURCES"].items()
-        }
+        observations = FIXTURE["fixture_observations"]()
         if denied_phone:
-            observations["approved_tailnet"]["phone-ui"] = "deny"
+            observations["approved_tailnet"]["targets"]["browser-dashboard"]["ipv4"] = "deny"
         return json.dumps({
             "schema": 1, "phase": "post-switch", "attempt": "fixture-attempt",
             "boot": "fixture-guest", "scope_sha256": self.context.scope_sha256,
@@ -94,7 +91,7 @@ class RecoveryCompositionTests(unittest.TestCase):
         self.assertEqual(self.recover(None, context=early)["status"], "awaiting_evidence")
         self.assertEqual(self.recover(None, context=expired)["status"], "rolled_back")
         self.assertEqual(self.recover(None, context=expired)["status"], "rolled_back")
-        self.assertEqual(self.calls, ["config", "firewall", "settings", "shutdown", "baseline"])
+        self.assertEqual(self.calls, ["preflight", "config", "firewall", "settings", "shutdown", "baseline"])
 
     def test_bound_failed_phone_check_rolls_back_immediately(self):
         self.assertEqual(self.recover(self.evidence(denied_phone=True))["status"], "rolled_back")
@@ -104,4 +101,13 @@ class RecoveryCompositionTests(unittest.TestCase):
         self.assertEqual(self.recover(None, armed=False)["status"], "not_armed")
         changed = replace(self.context, packet_sha256="f" * 64, now=121)
         self.assertEqual(self.recover(None, context=changed)["stage"], "packet_refused")
+        self.assertEqual(self.calls, [])
+
+    def test_terminal_receipt_refuses_a_different_request_or_windows_boot(self):
+        self.assertEqual(self.recover(self.evidence())["status"], "retained")
+        for context in (
+            replace(self.context, request_sha256="b" * 64),
+            replace(self.context, post_switch_windows_boot="33333333-3333-4333-8333-333333333333"),
+        ):
+            self.assertEqual(self.recover(None, context=context)["stage"], "prior_reservation")
         self.assertEqual(self.calls, [])

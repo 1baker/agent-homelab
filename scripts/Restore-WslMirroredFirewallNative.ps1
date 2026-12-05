@@ -3,13 +3,20 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Get-WslMirroredFirewallFingerprint.ps1')
 . (Join-Path $PSScriptRoot 'Restore-WslMirroredFirewall.ps1')
 
-function Restore-WslMirroredFirewallNative {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][System.Collections.IDictionary]$Baseline,
-        [Parameter(Mandatory)][System.Collections.IDictionary]$Candidate,
-        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$OwnedRules
-    )
+function Get-WslOwnedFirewallRule {
+    param([string]$Name)
+
+    $rules = @(Get-NetFirewallHyperVRule -PolicyStore PersistentStore -Name $Name -ErrorAction Stop)
+    if ($rules.Count -ne 1 -or $rules[0].InstanceID -ine $Name -or
+        $rules[0].VMCreatorId -ine $script:WslCreatorId) {
+        throw 'reviewed WSL rule no longer has an exact local identity'
+    }
+    return $rules[0]
+}
+
+function Assert-WslMirroredFirewallPreflight {
+    param($Baseline, $Candidate, $OwnedRules)
+
     Assert-WslPolicySnapshot $Baseline.ActiveStore
     Assert-WslPolicySnapshot $Candidate.ActiveStore
     if (-not (Test-WslPolicySnapshot $Candidate.ActiveStore (
@@ -17,6 +24,24 @@ function Restore-WslMirroredFirewallNative {
     ))) {
         throw 'effective policy differs from the reviewed candidate'
     }
+    $activeOwned = @($OwnedRules | Where-Object { $Candidate.ActiveStore.Rules.Contains($_) })
+    Assert-WslFirewallRollbackPreimage $Baseline.ActiveStore $Candidate.ActiveStore $activeOwned $Candidate.ActiveStore
+    Assert-WslFirewallRollbackPreimage $Baseline.PersistentStore $Candidate.PersistentStore $OwnedRules (
+        Get-WslMirroredFirewallFingerprint -PolicyStore PersistentStore
+    )
+    foreach ($name in $OwnedRules) {
+        Get-WslOwnedFirewallRule $name | Out-Null
+    }
+}
+
+function Restore-WslMirroredFirewallNative {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Baseline,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Candidate,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$OwnedRules
+    )
+    Assert-WslMirroredFirewallPreflight $Baseline $Candidate $OwnedRules
 
     $binding = @{
         Baseline = $Baseline.PersistentStore
@@ -25,12 +50,8 @@ function Restore-WslMirroredFirewallNative {
         ReadPolicy = { Get-WslMirroredFirewallFingerprint -PolicyStore PersistentStore }
         RemoveOwnedRule = {
             param($Name)
-            $rules = @(Get-NetFirewallHyperVRule -PolicyStore PersistentStore -Name $Name -ErrorAction Stop)
-            if ($rules.Count -ne 1 -or $rules[0].InstanceID -ine $Name -or
-                $rules[0].VMCreatorId -ine $script:WslCreatorId) {
-                throw 'reviewed WSL rule no longer has an exact local identity'
-            }
-            Remove-NetFirewallHyperVRule -InputObject $rules[0] -Confirm:$false -ErrorAction Stop
+            $rule = Get-WslOwnedFirewallRule $Name
+            Remove-NetFirewallHyperVRule -InputObject $rule -Confirm:$false -ErrorAction Stop
         }
         SetInboundDefault = {
             param($Action)

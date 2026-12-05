@@ -10,7 +10,9 @@ from threading import Event
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/wsl-mirrored-rollback.py"
 MODULE = runpy.run_path(str(SCRIPT))
+BINDING = {"request_sha256": "a" * 64, "packet_sha256": "b" * 64, "windows_boot": "boot"}
 STAGES = [
+    "preflight",
     "restore_wsl_config", "restore_firewall", "verify_restored_settings",
     "shutdown_wsl", "verify_recovered_baseline",
 ]
@@ -37,7 +39,7 @@ class RollbackTests(unittest.TestCase):
     def supervise(self, verdict, *, operations=None, armed=True, attempt="fixture-attempt"):
         return MODULE["supervise_rollback"](
             self.root, attempt, verdict, operations or self.actions(),
-            armed_post_switch=armed,
+            armed_post_switch=armed, binding=BINDING,
         )
 
     def test_retained_and_unarmed_run_no_operations(self):
@@ -46,7 +48,9 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(self.supervise(None, attempt="../outside")["status"], "not_armed")
         self.assertEqual(self.calls, [])
         receipt = self.root / "fixture-attempt/result.json"
-        self.assertEqual(json.loads(receipt.read_text()), {"status": "retained", "stage": "post_switch_checks"})
+        self.assertEqual(json.loads(receipt.read_text()), {
+            "binding": BINDING, "result": {"status": "retained", "stage": "post_switch_checks"},
+        })
         self.assertEqual(self.supervise("rollback_required")["status"], "retained")
         self.assertEqual(self.calls, [])
 
@@ -54,21 +58,22 @@ class RollbackTests(unittest.TestCase):
         report = self.supervise(None)
         self.assertEqual(report, {"status": "rolled_back", "stage": "verify_recovered_baseline"})
         self.assertEqual(self.calls, STAGES)
-        self.assertEqual(json.loads((self.root / "fixture-attempt/result.json").read_text()), report)
+        self.assertEqual(json.loads((self.root / "fixture-attempt/result.json").read_text()),
+                         {"binding": BINDING, "result": report})
         self.assertEqual(self.supervise("retain_mirrored"), report)
         self.assertEqual(self.calls, STAGES)
 
     def test_unverified_restored_firewall_blocks_shutdown(self):
         report = self.supervise("rollback_required", operations=self.actions("restore_firewall"))
         self.assertEqual(report, {"status": "manual_recovery_required", "stage": "restore_firewall"})
-        self.assertEqual(self.calls, STAGES[:2])
+        self.assertEqual(self.calls, STAGES[:3])
 
     def test_ambiguous_shutdown_is_never_retried(self):
         report = self.supervise("rollback_required", operations=self.actions("shutdown_wsl"))
         self.assertEqual(report, {"status": "manual_recovery_required", "stage": "shutdown_wsl"})
         self.assertEqual(self.supervise("rollback_required")["stage"], "prior_reservation")
         self.assertEqual(self.supervise("retain_mirrored")["stage"], "prior_reservation")
-        self.assertEqual(self.calls, STAGES[:4])
+        self.assertEqual(self.calls, STAGES[:5])
 
     def test_concurrent_dispatch_preserves_the_first_reservation(self):
         entered, release = Event(), Event()
@@ -81,3 +86,7 @@ class RollbackTests(unittest.TestCase):
                 release.set()
             self.assertEqual(first.result(timeout=3)["status"], "rolled_back")
         self.assertEqual(self.calls, STAGES)
+
+    def test_failed_firewall_preflight_performs_no_mutation(self):
+        self.assertEqual(self.supervise(None, operations=self.actions("preflight"))["stage"], "preflight")
+        self.assertEqual(self.calls, ["preflight"])

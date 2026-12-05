@@ -1,7 +1,7 @@
 # Fixed operation bridge for a reviewed Windows supervisor. JSON input is private.
 [CmdletBinding()]
 param(
-    [ValidateSet('identify-owner', 'restore-config', 'restore-firewall', 'verify-settings', 'shutdown-wsl')]
+    [ValidateSet('identify-owner', 'preflight', 'restore-config', 'restore-firewall', 'verify-settings', 'shutdown-wsl', 'restart-wsl')]
     [string]$Operation
 )
 
@@ -34,7 +34,7 @@ function Invoke-WslRecoveryStep {
     if ($binding -isnot [System.Collections.IDictionary]) {
         throw 'invalid recovery binding shape'
     }
-    return (Invoke-WslMirroredRecoveryOperation -Operation $Name -Binding $binding) -eq $true
+    return Invoke-WslMirroredRecoveryOperation -Operation $Name -Binding $binding
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -46,7 +46,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         $chars = New-Object char[] 131073
         $count = [Console]::In.ReadBlock($chars, 0, $chars.Length)
         $bindingJson = [string]::new($chars, 0, $count)
-        if (Invoke-WslRecoveryStep -Name $Operation -Json $bindingJson) {
+        $result = Invoke-WslRecoveryStep -Name $Operation -Json $bindingJson
+        if ($Operation -ceq 'restart-wsl' -and $result -is [pscustomobject]) {
+            [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress))
+            exit 0
+        }
+        if ($result -is [bool] -and $result) {
             [Console]::Out.WriteLine('{"status":"verified"}')
             exit 0
         }

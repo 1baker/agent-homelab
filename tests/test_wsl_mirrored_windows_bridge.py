@@ -8,7 +8,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/wsl-mirrored-windows-bridge.py"
 BRIDGE = runpy.run_path(str(SCRIPT))["make_windows_operations"]
-SYSTEM_ROOT = Path(__file__).resolve().parent / "fixture-system"
+SYSTEM_DIRECTORY = Path(__file__).resolve().parent / "fixture-system"
 
 
 class WindowsBridgeTests(unittest.TestCase):
@@ -19,18 +19,19 @@ class WindowsBridgeTests(unittest.TestCase):
             calls.append((argv, options))
             return subprocess.CompletedProcess(argv, 0, b'{"status":"verified"}\r\n')
 
-        operations = BRIDGE(binding, lambda: True, system_root=SYSTEM_ROOT, run=run)
+        operations = BRIDGE(binding, system_directory=SYSTEM_DIRECTORY, run=run)
+        self.assertTrue(operations.preflight())
         self.assertTrue(operations.restore_wsl_config())
         self.assertTrue(operations.restore_firewall())
         self.assertTrue(operations.verify_restored_settings())
         self.assertTrue(operations.shutdown_wsl())
-        self.assertTrue(operations.verify_recovered_baseline())
+        self.assertEqual(operations.restart_wsl(), b'{"status":"verified"}')
         self.assertEqual(
             [argv[-1] for argv, _ in calls],
-            ["restore-config", "restore-firewall", "verify-settings", "shutdown-wsl"],
+            ["preflight", "restore-config", "restore-firewall", "verify-settings", "shutdown-wsl", "restart-wsl"],
         )
         for argv, options in calls:
-            self.assertEqual(Path(argv[0]), SYSTEM_ROOT / "System32/WindowsPowerShell/v1.0/powershell.exe")
+            self.assertEqual(Path(argv[0]), SYSTEM_DIRECTORY / "WindowsPowerShell/v1.0/powershell.exe")
             self.assertTrue(argv[-3].endswith("Invoke-WslMirroredRecoveryStep.ps1"))
             self.assertEqual(json.loads(options["input"]), binding)
             self.assertEqual(options["timeout"], 30)
@@ -46,7 +47,7 @@ class WindowsBridgeTests(unittest.TestCase):
                     calls.append(argv)
                     return subprocess.CompletedProcess(argv, returncode, stdout)
 
-                operations = BRIDGE({}, lambda: False, system_root=SYSTEM_ROOT, run=run)
+                operations = BRIDGE({}, system_directory=SYSTEM_DIRECTORY, run=run)
                 self.assertFalse(operations.shutdown_wsl())
                 self.assertEqual(len(calls), 1)
 
@@ -54,5 +55,5 @@ class WindowsBridgeTests(unittest.TestCase):
         def timeout(argv, **options):
             raise subprocess.TimeoutExpired(argv, options["timeout"])
 
-        operations = BRIDGE({}, lambda: False, system_root=SYSTEM_ROOT, run=timeout)
+        operations = BRIDGE({}, system_directory=SYSTEM_DIRECTORY, run=timeout)
         self.assertFalse(operations.shutdown_wsl())

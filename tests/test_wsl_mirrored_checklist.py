@@ -11,13 +11,39 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/wsl-mirrored-checklist.py"
 CHECKLIST = runpy.run_path(str(SCRIPT))
 TARGETS = {
-    "dashboard-ui": "tailnet",
-    "shared-proxy-extra-route": "private",
-    "private-mcp": "private",
-    "reverse-relay": "bastion",
+    name: {
+        "lane": lane, "transport": transport,
+        "endpoint_sha256": hashlib.sha256(name.encode()).hexdigest(),
+        "families": {"ipv4": transport != "unix", "ipv6": transport == "https"},
+    }
+    for name, (lane, transport) in CHECKLIST["REQUIRED_TARGETS"].items()
 }
-MATRIX = json.dumps({"schema": 1, "targets": TARGETS}).encode()
+VANTAGES = {name: hashlib.sha256(name.encode()).hexdigest() for name in CHECKLIST["EXPOSURE_SOURCES"]}
+MATRIX_OBJECT = {"schema": 2, "targets": TARGETS, "vantages": VANTAGES}
+MATRIX = json.dumps(MATRIX_OBJECT).encode()
 DIGEST = hashlib.sha256(MATRIX).hexdigest()
+
+
+def fixture_observations():
+    observations = {}
+    for source, vantage in VANTAGES.items():
+        targets = {}
+        for name, target in TARGETS.items():
+            lane = target["lane"]
+            result = {
+                "owner_baseline": "absent" if lane == "absent" else "verified",
+                "approved_tailnet": {"authenticated": "authenticated", "retained": "allow"}.get(lane, "deny"),
+                "bastion": "allow" if lane == "bastion" else "deny",
+                "lan": "deny",
+            }[source]
+            targets[name] = {
+                "endpoint_sha256": target["endpoint_sha256"],
+                **{family: result if enabled else "unsupported" for family, enabled in target["families"].items()},
+            }
+            if source == "owner_baseline" and target["transport"] == "unix":
+                targets[name]["local"] = result
+        observations[source] = {"vantage_sha256": vantage, "targets": targets}
+    return observations
 
 
 class ChecklistTests(unittest.TestCase):
@@ -39,13 +65,7 @@ class ChecklistTests(unittest.TestCase):
         }
 
         if phase == "post-switch":
-            evidence["exposure"] = {
-                "approved_tailnet": {key: "allow" if lane == "tailnet" else "deny"
-                                     for key, lane in TARGETS.items()},
-                "bastion": {key: "allow" if lane == "bastion" else "deny"
-                            for key, lane in TARGETS.items()},
-                "lan": dict.fromkeys(TARGETS, "deny"),
-            }
+            evidence["exposure"] = fixture_observations()
         return evidence
 
     def evaluate(self, phase, evidence):
@@ -111,16 +131,16 @@ class ChecklistTests(unittest.TestCase):
 
     def test_shared_proxy_extra_route_cannot_appear_as_tailnet_allowed(self):
         evidence = self.evidence("post-switch")
-        evidence["exposure"]["approved_tailnet"]["shared-proxy-extra-route"] = "allow"
+        evidence["exposure"]["approved_tailnet"]["targets"]["browser-unrelated-proxy-paths"]["ipv4"] = "allow"
         self.assertEqual(
             self.evaluate("post-switch", evidence),
             (1, {"verdict": "rollback_required",
-                 "problems": ["exposure_mismatch:approved_tailnet:shared-proxy-extra-route"]}),
+                 "problems": ["exposure_mismatch:approved_tailnet:browser-unrelated-proxy-paths"]}),
         )
 
     def test_missing_target_cannot_be_hidden_by_aggregate_pass(self):
         evidence = self.evidence("post-switch")
-        del evidence["exposure"]["bastion"]["private-mcp"]
+        del evidence["exposure"]["bastion"]["targets"]["browser-core-windows"]
         self.assertEqual(
             self.evaluate("post-switch", evidence),
             (1, {"verdict": "rollback_required", "problems": ["exposure_target_coverage:bastion"]}),
@@ -133,3 +153,23 @@ class ChecklistTests(unittest.TestCase):
             self.evaluate("post-switch", evidence),
             (1, {"verdict": "rollback_required", "problems": ["exposure_matrix_unavailable_or_invalid"]}),
         )
+
+    def test_approved_digest_cannot_bless_a_missing_required_route(self):
+        targets = dict(TARGETS)
+        del targets["browser-viewer"]
+        incomplete = json.dumps({**MATRIX_OBJECT, "targets": targets}).encode()
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            CHECKLIST["decode_exposure_targets"](incomplete, hashlib.sha256(incomplete).hexdigest())
+
+    def test_wrong_family_endpoint_or_vantage_refuses_retain(self):
+        for field, key, value in (
+            ("targets", "ipv6", "unsupported"),
+            ("targets", "endpoint_sha256", "0" * 64),
+            ("vantage", "vantage_sha256", "0" * 64),
+        ):
+            with self.subTest(key=key):
+                evidence = self.evidence("post-switch")
+                vantage = evidence["exposure"]["approved_tailnet"]
+                proof = vantage["targets"]["browser-viewer"] if field == "targets" else vantage
+                proof[key] = value
+                self.assertEqual(self.evaluate("post-switch", evidence)[0], 1)

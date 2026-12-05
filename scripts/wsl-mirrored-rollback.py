@@ -13,6 +13,7 @@ ATTEMPT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 
 @dataclass(frozen=True)
 class RecoveryOperations:
+    preflight: Callable[[], bool]
     restore_wsl_config: Callable[[], bool]
     restore_firewall: Callable[[], bool]
     verify_restored_settings: Callable[[], bool]
@@ -20,11 +21,11 @@ class RecoveryOperations:
     verify_recovered_baseline: Callable[[], bool]
 
 
-def _record(reservation: Path, result: dict[str, str]) -> dict[str, str]:
+def _record(reservation: Path, binding: dict[str, str], result: dict[str, str]) -> dict[str, str]:
     scratch = reservation / "result.tmp"
     try:
         with scratch.open("x", encoding="utf-8") as file:
-            json.dump(result, file)
+            json.dump({"binding": binding, "result": result}, file)
             file.flush()
             os.fsync(file.fileno())
         scratch.replace(reservation / "result.json")
@@ -33,10 +34,11 @@ def _record(reservation: Path, result: dict[str, str]) -> dict[str, str]:
     return result
 
 
-def _prior_outcome(reservation: Path) -> dict[str, str]:
+def _prior_outcome(reservation: Path, binding: dict[str, str]) -> dict[str, str]:
     try:
         with (reservation / "result.json").open("r", encoding="utf-8") as file:
-            receipt = json.loads(file.read(1024))
+            saved = json.loads(file.read(2048))
+            receipt = saved.get("result") if isinstance(saved, dict) and saved.get("binding") == binding else None
     except (OSError, ValueError, RecursionError):
         receipt = None
     if receipt in (
@@ -47,12 +49,12 @@ def _prior_outcome(reservation: Path) -> dict[str, str]:
     return {"status": "manual_recovery_required", "stage": "prior_reservation"}
 
 
-def prior_recovery_outcome(state_root: Path, attempt: str) -> dict[str, str] | None:
+def prior_recovery_outcome(state_root: Path, attempt: str, binding: dict[str, str]) -> dict[str, str] | None:
     """Report an existing reservation without dispatching any recovery work."""
     if not ATTEMPT_ID.fullmatch(attempt):
         raise ValueError("invalid recovery attempt")
     reservation = state_root / attempt
-    return _prior_outcome(reservation) if reservation.exists() else None
+    return _prior_outcome(reservation, binding) if reservation.exists() else None
 
 
 def supervise_rollback(
@@ -62,6 +64,7 @@ def supervise_rollback(
     operations: RecoveryOperations,
     *,
     armed_post_switch: bool,
+    binding: dict[str, str],
 ) -> dict[str, str]:
     """Run only after the owner confirms the exact post-switch attempt.
 
@@ -77,14 +80,15 @@ def supervise_rollback(
     try:
         reservation.mkdir(mode=0o700)
     except FileExistsError:
-        return _prior_outcome(reservation)
+        return _prior_outcome(reservation, binding)
     except OSError:
         return {"status": "manual_recovery_required", "stage": "reservation_unavailable"}
 
     if post_switch_verdict == "retain_mirrored":
-        return _record(reservation, {"status": "retained", "stage": "post_switch_checks"})
+        return _record(reservation, binding, {"status": "retained", "stage": "post_switch_checks"})
 
     steps = (
+        ("preflight", operations.preflight),
         ("restore_wsl_config", operations.restore_wsl_config),
         ("restore_firewall", operations.restore_firewall),
         ("verify_restored_settings", operations.verify_restored_settings),
@@ -97,6 +101,6 @@ def supervise_rollback(
         except Exception:  # A callback may have changed state before it failed.
             succeeded = False
         if not succeeded:
-            return _record(reservation, {"status": "manual_recovery_required", "stage": stage})
+            return _record(reservation, binding, {"status": "manual_recovery_required", "stage": stage})
 
-    return _record(reservation, {"status": "rolled_back", "stage": "verify_recovered_baseline"})
+    return _record(reservation, binding, {"status": "rolled_back", "stage": "verify_recovered_baseline"})

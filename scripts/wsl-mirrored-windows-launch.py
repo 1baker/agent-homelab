@@ -2,12 +2,15 @@
 """Run one reviewed Windows-only recovery attempt from private owner custody."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
+import re
 import runpy
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import ExitStack
@@ -15,7 +18,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import NAMESPACE_OID, UUID, uuid5
+from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 SCRIPTS = Path(__file__).resolve().parent
 RECOVERY = runpy.run_path(str(SCRIPTS / "wsl-mirrored-recovery.py"))
@@ -25,11 +28,30 @@ CHECKLIST = RECOVERY["CHECKLIST"]
 OWNER_FIELDS = {
     "schema", "attempt", "owner_sid", "baseline_boot_utc", "packet_sha256",
     "scope_sha256", "collection_seconds", "recovery_proof_seconds",
+    "config_alias", "config_target", "recovery_distro", "recovery_collector_sha256",
 }
 
 
-def read_owner(system_root):
-    powershell = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+def native_system_directory():
+    """Resolve System32 through the Windows API, before running PowerShell."""
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise ValueError("owner launcher requires native 64-bit Windows")
+    kernel = ctypes.WinDLL("kernel32.dll", winmode=0x800)
+    get_directory = kernel.GetSystemDirectoryW
+    get_directory.argtypes = (ctypes.c_wchar_p, ctypes.c_uint)
+    get_directory.restype = ctypes.c_uint
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = get_directory(buffer, len(buffer))
+    if not 0 < size < len(buffer):
+        raise ValueError("native Windows system directory unavailable")
+    directory = Path(buffer.value)
+    if not BRIDGE["native_powershell"](directory).is_file():
+        raise ValueError("native Windows PowerShell unavailable")
+    return directory
+
+
+def read_owner(system_directory):
+    powershell = BRIDGE["native_powershell"](system_directory)
     result = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-File",
          str(SCRIPTS / "Invoke-WslMirroredRecoveryStep.ps1"), "-Operation", "identify-owner"],
@@ -69,8 +91,21 @@ def _guest_boot(report, windows_boot):
         return None
 
 
-def launch(request_path, request_sha256, *, armed, system_root, get_owner=read_owner,
-           make_bridge=BRIDGE["make_windows_operations"], clock=time.time, pause=time.sleep):
+def run_recovery_collector(source, challenge_path, timeout):
+    """Run the reviewed collector bytes once in the current native interpreter."""
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-", str(challenge_path)], input=source,
+            stdout=output, stderr=subprocess.DEVNULL, timeout=timeout, check=True,
+            cwd=challenge_path.parent,
+        )
+        output.seek(0)
+        return CHECKLIST["load_object"](CHECKLIST["read_bounded"](output))
+
+
+def launch(request_path, request_sha256, *, armed, system_directory, get_owner=read_owner,
+           make_bridge=BRIDGE["make_windows_operations"], collect_recovery=run_recovery_collector,
+           clock=time.time, pause=time.sleep):
     if not armed:
         return {"status": "not_armed", "stage": "admission"}
     request_path = Path(request_path)
@@ -78,12 +113,16 @@ def launch(request_path, request_sha256, *, armed, system_root, get_owner=read_o
     try:
         request = PACKET["_object"](PACKET["_reviewed_bytes"](request_path, request_sha256))
         if (
-            set(request) != OWNER_FIELDS or type(request["schema"]) is not int or request["schema"] != 1
+            set(request) != OWNER_FIELDS or type(request["schema"]) is not int or request["schema"] != 2
             or any(type(request[key]) is not int or not 1 <= request[key] <= 3600
                    for key in ("collection_seconds", "recovery_proof_seconds"))
         ):
             raise ValueError("invalid owner request")
-        identity = get_owner(system_root)
+        collector = PACKET["_reviewed_bytes"](root / "recovery-collector.py", request["recovery_collector_sha256"])
+        distro = request["recovery_distro"]
+        if not isinstance(distro, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", distro):
+            raise ValueError("invalid recovery distro")
+        identity = get_owner(system_directory)
         sid = identity["Sid"]
         if sid != request["owner_sid"]:
             raise ValueError("wrong Windows owner")
@@ -91,37 +130,42 @@ def launch(request_path, request_sha256, *, armed, system_root, get_owner=read_o
         post_boot, boot_time = _boot_id(sid, identity["BootUtc"])
         now = int(clock())
         profile = Path(identity["Profile"])
+        alias = Path(request["config_alias"])
+        target = Path(request["config_target"])
+        if alias != profile / ".wslconfig" or not target.is_absolute():
+            raise ValueError("wrong reviewed WSL config binding")
         state = root / "state"
         if not old_time < boot_time <= now or not profile.is_absolute() or not state.is_dir():
             raise ValueError("wrong Windows boot or owner path")
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RecursionError):
         return {"status": "manual_recovery_required", "stage": "owner_request_refused"}
 
-    report, evidence = _private_report(root / "post-switch.json")
-    guest_boot = _guest_boot(report, post_boot)
+    def collect():
+        now = int(clock())
+        witness, _ = _private_report(root / "post-switch-witness.json")
+        boot = None
+        if (
+            witness and witness.get("attempt") == request["attempt"]
+            and witness.get("request_sha256") == request_sha256
+            and witness.get("distro") == distro and type(witness.get("observed_at")) is int
+            and boot_time <= witness["observed_at"] <= now
+        ):
+            boot = _guest_boot(witness, post_boot)
+        report, evidence = _private_report(root / "post-switch.json")
+        if (
+            not report or report.get("windows_boot") != post_boot
+            or report.get("request_sha256") != request_sha256 or report.get("distro") != distro
+        ):
+            evidence = None
+        return boot, evidence, now
+
+    guest_boot, evidence, now = collect()
     context = RECOVERY["RecoveryContext"](
         root / "packet.json", request["packet_sha256"], request["attempt"], baseline, post_boot,
         request["scope_sha256"], guest_boot, state, boot_time, boot_time + request["collection_seconds"], now,
+        request_sha256,
     )
     with ExitStack() as cleanup:
-        shutdown_started = None
-
-        def recovered():
-            proof_deadline = shutdown_started + request["recovery_proof_seconds"]
-            for _ in range(request["recovery_proof_seconds"] + 1):
-                if clock() > proof_deadline:
-                    break
-                proof, _ = _private_report(root / "recovered-baseline.json")
-                recovered_boot = _guest_boot(proof, post_boot)
-                if recovered_boot and recovered_boot != guest_boot:
-                    bounds = SimpleNamespace(
-                        phase="baseline", boot=recovered_boot, attempt=context.attempt,
-                        scope_sha256=context.scope_sha256, not_before=shutdown_started, now=int(clock()),
-                    )
-                    if not CHECKLIST["evaluate"](bounds, proof):
-                        return True
-                pause(1)
-            return False
 
         def operations(artifacts):
             before = PACKET["_object"](artifacts["firewall_baseline"])
@@ -133,7 +177,9 @@ def launch(request_path, request_sha256, *, armed, system_root, get_owner=read_o
                 "OwnerSid": sid,
                 "BaselineBootUtc": request["baseline_boot_utc"],
                 "PostSwitchBootUtc": identity["BootUtc"],
-                "ConfigPath": str(profile / ".wslconfig"),
+                "ConfigPath": str(alias),
+                "ConfigTargetPath": str(target),
+                "RecoveryDistro": distro,
                 "BackupPath": str(backup),
                 "BackupSha256": hashlib.sha256(artifacts["config_backup"]).hexdigest(),
                 "CandidateSha256": hashlib.sha256(artifacts["config_candidate"]).hexdigest(),
@@ -141,16 +187,55 @@ def launch(request_path, request_sha256, *, armed, system_root, get_owner=read_o
                 "FirewallCandidate": after,
                 "OwnedRules": sorted(after["PersistentStore"]["Rules"].keys() - before["PersistentStore"]["Rules"].keys()),
             }
-            bridge = make_bridge(bound, recovered, system_root=system_root)
+            bridge = make_bridge(bound, system_directory=system_directory)
+            shutdown_completed = None
 
             def shutdown():
-                nonlocal shutdown_started
-                shutdown_started = int(clock())
-                return bridge.shutdown_wsl()
+                nonlocal shutdown_completed
+                if bridge.shutdown_wsl() is not True:
+                    return False
+                shutdown_completed = clock()
+                return True
+
+            def recovered():
+                deadline = shutdown_completed + request["recovery_proof_seconds"]
+                boot_witness = CHECKLIST["load_object"](bridge.restart_wsl())
+                verified_at = clock()
+                boot = _guest_boot({"boot": boot_witness["Boot"], "windows_boot": post_boot}, post_boot)
+                uptime = boot_witness.get("Uptime")
+                if (
+                    boot is None or boot == context.guest_boot or not isinstance(uptime, str)
+                    or not re.fullmatch(r"[0-9]{1,12}\.[0-9]{2}", uptime)
+                    or not float(uptime) <= verified_at - shutdown_completed <= request["recovery_proof_seconds"]
+                ):
+                    return False
+                challenge = {
+                    "nonce": str(uuid4()), "attempt": context.attempt, "windows_boot": post_boot,
+                    "boot": boot, "scope_sha256": context.scope_sha256, "request_sha256": request_sha256,
+                    "issued_at": int(verified_at), "distro": distro,
+                }
+                # Only the owner-qualified collector can read this per-attempt handoff.
+                challenge_path = state / context.attempt / "recovery-challenge.json"
+                with challenge_path.open("x", encoding="utf-8") as stream:
+                    json.dump(challenge, stream)
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    return False
+                proof = collect_recovery(collector, challenge_path, remaining)
+                now = clock()
+                if now > deadline or not isinstance(proof, dict) or any(
+                    proof.get(key) != challenge[key] for key in ("nonce", "windows_boot", "request_sha256", "distro")
+                ):
+                    return False
+                bounds = SimpleNamespace(
+                    phase="baseline", boot=boot, attempt=context.attempt, scope_sha256=context.scope_sha256,
+                    not_before=challenge["issued_at"], now=int(now),
+                )
+                return not CHECKLIST["evaluate"](bounds, proof)
 
             return RECOVERY["ROLLBACK"]["RecoveryOperations"](
-                bridge.restore_wsl_config, bridge.restore_firewall, bridge.verify_restored_settings,
-                shutdown, recovered,
+                bridge.preflight, bridge.restore_wsl_config, bridge.restore_firewall,
+                bridge.verify_restored_settings, shutdown, recovered,
             )
 
         try:
@@ -159,9 +244,8 @@ def launch(request_path, request_sha256, *, armed, system_root, get_owner=read_o
                 if result["status"] != "awaiting_evidence":
                     return result
                 pause(1)
-                report, evidence = _private_report(root / "post-switch.json")
-                guest_boot = _guest_boot(report, post_boot)
-                context = replace(context, guest_boot=guest_boot, now=int(clock()))
+                guest_boot, evidence, now = collect()
+                context = replace(context, guest_boot=guest_boot, now=now)
             return {"status": "manual_recovery_required", "stage": "collection_clock_uncertain"}
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return {"status": "manual_recovery_required", "stage": "operation_binding_failed"}
@@ -175,10 +259,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if os.name != "nt":
         parser.error("run from the qualified Windows owner, outside WSL")
-    result = launch(
-        args.request, args.request_sha256, armed=args.arm_reviewed_attempt,
-        system_root=Path(os.environ["SystemRoot"]),
-    )
+    try:
+        system_directory = native_system_directory() if args.arm_reviewed_attempt else None
+        result = launch(
+            args.request, args.request_sha256, armed=args.arm_reviewed_attempt,
+            system_directory=system_directory,
+        )
+    except (OSError, ValueError):
+        result = {"status": "manual_recovery_required", "stage": "native_system_path_refused"}
     print(json.dumps(result))
     return 0 if result["status"] in {"retained", "rolled_back", "awaiting_evidence"} else 1
 

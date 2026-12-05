@@ -66,6 +66,15 @@ forwards and confirm unexpected remote listen requests are refused.
 [OpenSSH key format](https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT)
 [OpenSSH forwarding policy](https://man.openbsd.org/sshd_config.5#AllowTcpForwarding)
 
+Qualify the failed DEV relay in a separate owner-reviewed packet. Preserve
+its exact unit and drop-in preimages, verify all three DEV reverse legs and
+their selected local upstreams, qualify the tunnel-only key, then set
+`Restart=always` and retire only the obsolete mirrored-298
+`STARTUP-HOLD` condition. Before admitting cutover, verify the exact
+effective unit, one bounded recovery rehearsal and a successful response
+through each intended relay. Restore the saved unit and drop-in if any
+qualification fails. An active unit or a listening port alone is insufficient.
+
 ## Verification and rollback
 
 1. Establish an owner baseline in NAT. Record effective firewall behavior,
@@ -81,7 +90,11 @@ forwards and confirm unexpected remote listen requests are refused.
 3. Obtain two Native reviews at the same frozen plan-and-script revision
    before the live application. Chief stages the approved identity grants,
    filters and owner-approved rebinds. PM coordinates the quiet window and
-   restart. Chief restores exact thread identities once.
+   restart. Chief restores exact thread identities once. Any Linux or Docker
+   rebind has its own owner-reviewed preimage, revert command and service
+   readback. Hold cutover until both the rebind and its independent rollback
+   have a verified packet, or leave that service unmodified. The Windows
+   supervisor owns only the WSL config and reviewed Windows firewall delta.
 4. Replay the baseline after restart. Check listener continuity, Windows and
    WSL localhost, authenticated dashboard and viewer, approved browser and
    agent status calls, lab-clock path, all reverse relays, model health and
@@ -138,21 +151,29 @@ guest shutdown. The live Windows bindings require exact-head review.
 
 ### Per-target exposure evidence
 
-A post-switch verdict also requires the exact reviewed exposure matrix.
-Its SHA-256 must match the supervisor's scope binding. The version 1 matrix
-uses a `targets` mapping from opaque target identifiers to `tailnet`,
-`bastion`, or `private`. Every class must be present. Distinguish
-application paths even when they share one proxy port. Model unrelated
-proxy paths and control origins as private targets.
+A post-switch verdict requires the version 2 exposure matrix and its
+exact SHA-256. Each fixed service role has its own target, including
+authenticated dashboard and viewer paths, their denied shared-proxy
+neighbor, Windows and WSL control and backend ports, expected DEV
+absences, guest-local transport, and each production and DEV reverse
+relay. Every other known shared-proxy path and current transient listener
+from the protected inventory gets a distinct target before review.
+Keep the existing Windows tailnet download route separate from the new
+phone allowlist. The owner requalifies the role and endpoint bindings when
+the underlying inventory moves.
 
-The post-switch evidence uses an `exposure` object with one
-`allow` or `deny` observation per approved target from each of
-`approved_tailnet`, `bastion`, and `lan`. The collector must bind its
-actual vantage point and authenticate the positive application checks.
-The evaluator allows only each identity's corresponding target class.
-Unknown, missing or unexpected observations require rollback even if
-the aggregate service checks claim success. Keep actual endpoints in the
-private owner matrix.
+For each target, pin a digest of its private endpoint record, including
+logical host, transport, address, port and route or Unix path as applicable.
+Record the transport, expected lane and explicit IPv4 and IPv6 support in
+the matrix. One distinct private digest binds each of the approved tailnet,
+Bastion, non-tailnet LAN and owner baseline vantage identities. Observations
+must return those same vantage and endpoint digests and the expected
+result for each family, with `unsupported` only where explicitly reviewed.
+The owner also supplies local evidence for Unix listeners and distinguishes
+verified localhost or container custody from expected absence. Tailnet
+application positives must confirm authentication. Unknown, missing and
+extra observations require rollback even when aggregate checks pass.
+Endpoint records and collector configurations stay in protected custody.
 
 ### Passive Windows baseline acquisition
 
@@ -247,46 +268,61 @@ to supply the trusted context and run its fixed Windows callbacks.
 ### Owner-side Windows operations
 
 The Windows operation binding checks the current Windows SID, native boot
-time and actual user profile before every callback. Before requesting WSL
-shutdown it rechecks the restored configuration digest and both firewall
-stores. The shutdown callback invokes only the Windows system copy of WSL
-with its shutdown option. A subprocess timeout or ambiguous result belongs
-to the supervisor's existing reservation and manual-recovery path.
+and profile before every callback. The protected request pins the profile
+`.wslconfig` alias and exact target. Compare the alias with the real
+profile and accept only the reviewed regular file or the reviewed absolute
+symbolic link to a regular target. Stage and atomically replace the target on
+its own volume. Verify the alias still resolves to the same file and read
+back restored bytes.
 
-Keep this binding behind the approved supervisor. The caller supplies
-the validated packet, private state directory, bounded subprocess
-execution and independent post-recovery baseline proof. The Windows
-callback fixture uses stub operations and makes no host changes.
+Read and validate both config operands and both firewall stores, including
+the reviewed rule delta, before replacing anything. Recheck the firewall
+before config replacement and recheck each operand before its own effect.
+Before requesting shutdown or restarting, confirm restored config and
+firewall readback. A callback failure stays in the once-only reservation
+and requires the owner to reconcile the partial or uncertain outcome.
 
-### Windows callback transport
+### Windows callback transport and terminal verdict
 
-The Python supervisor builds callbacks around one fixed PowerShell
-bridge. It passes a bounded private JSON binding on stdin and sends a
-fixed operation name. PowerShell emits a short verified or uncertain
-reply. The caller treats deadline expiry, unexpected output and nonzero
-exit status as uncertain. The once-only supervisor retains custody after
-uncertainty and does not repeat the callback. Post-recovery validation is
-a separate owner-bound callback. Fixtures exercise both sides with the
-actual Windows mutation callbacks stubbed.
+The launcher resolves native System32 through the Windows API before the
+first PowerShell identity query. The identity query and all callbacks use
+that same native PowerShell path. The bridge carries a bounded private JSON
+binding through stdin and uses one fixed operation name per callback.
+Timeout, unexpected output or nonzero exit remains uncertain.
 
-The supervisor reserves both terminal outcomes in the same attempt
-directory. A durable retain receipt preserves the verified cutover when
-later evidence is missing. A durable rolled-back receipt prevents another
-rollback or a late retain. An incomplete or uncertain reservation blocks
-automatic redispatch and requires owner recovery.
+Reserve both terminal outcomes in the same attempt directory. Bind terminal
+receipts to the exact owner request, rollback packet and actual post-switch
+Windows boot. An incomplete, legacy, mismatched or uncertain reservation
+never authorizes redispatch. A verified retain or rollback replays only under
+the exact original binding.
 
-### Windows owner launcher
+### Windows owner launcher and recovery witness
 
-Prepare a separately reviewed private owner request with its exact digest.
-The request binds the owner SID, original Windows boot, attempt, reviewed
-packet and exposure digests, and collection and recovery-proof windows.
-The launcher queries the Windows owner and actual boot from PowerShell.
-It accepts post-switch and recovery evidence from the protected collector
-directory only when it matches that Windows boot. It stages exact approved
-backup bytes only on the rollback path. Completion of rollback requires
-fresh NAT service readback from a recovered guest. If that proof is absent
-or uncertain, the recorded reservation leaves the attempt for the owner.
+Prepare a separately reviewed schema 2 owner request. Pin its digest and bind
+the owner SID, baseline Windows boot, attempt, packet and exposure digests,
+config alias and target, exact installed WSL distro, collector digest and
+finite collection windows. Before evaluating post-switch evidence, a
+protected Windows owner witness must record the actual guest boot for that
+distro, attempt and request independently of the service collector. It
+writes `post-switch-witness.json`; the service collector supplies
+`post-switch.json` on the same verified boot. A missing witness cannot
+retain mirrored mode.
 
-The current fixtures exercise timeout recovery, replay and proof refusal.
-The launcher must be reviewed with its exact private runtime inputs
-before any operator arms it.
+On rollback the native actor shuts WSL down, confirms success, then starts
+only the selected distro through the Windows system WSL command. It reads
+the new guest's kernel boot ID and uptime directly through that invocation.
+An old boot, an uptime predating confirmed shutdown or a failed start leaves
+the reservation for manual recovery. The launcher's new per-attempt
+challenge binds the witnessed guest, Windows boot, owner request, distro,
+scope and nonce. Run the exact bytes of the owner-reviewed
+`recovery-collector.py` once under the current isolated native Python
+interpreter with the challenge file path. The collector reads the challenge,
+independently observes NAT and the required baseline services on that boot,
+and returns one bounded JSON object. The supervisor checks freshness and
+the exact challenge before recording success. A stale or synthetic baseline
+file cannot supply the boot witness or prove recovery.
+
+Chief must qualify the exact owner request, Windows witness and collector
+implementation, runtime and data custody before arming a live attempt.
+Offline fixtures use disposable symlinks, stubbed host operations and
+synthetic proof. They establish the checks and sequencing in Source.

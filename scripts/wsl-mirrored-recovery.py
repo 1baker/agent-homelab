@@ -30,6 +30,7 @@ class RecoveryContext:
     not_before: int
     deadline: int
     now: int
+    request_sha256: str
 
 
 def _post_switch_verdict(context, evidence, exposure_bytes):
@@ -75,7 +76,11 @@ def recover(context, evidence, make_operations, *, armed_post_switch):
     except (ValueError, OSError, RecursionError, configparser.Error):
         return {"status": "manual_recovery_required", "stage": "packet_refused"}
 
-    prior = ROLLBACK["prior_recovery_outcome"](context.state_root, context.attempt)
+    binding = {
+        "request_sha256": context.request_sha256, "packet_sha256": context.packet_sha256,
+        "windows_boot": context.post_switch_windows_boot,
+    }
+    prior = ROLLBACK["prior_recovery_outcome"](context.state_root, context.attempt, binding)
     if prior is not None:
         return prior
 
@@ -86,5 +91,5 @@ def recover(context, evidence, make_operations, *, armed_post_switch):
     # Factory only binds callbacks. The supervisor reserves before dispatch.
     operations = None if verdict == "retain_mirrored" else make_operations(artifacts)
     return ROLLBACK["supervise_rollback"](
-        context.state_root, context.attempt, verdict, operations, armed_post_switch=True,
+        context.state_root, context.attempt, verdict, operations, armed_post_switch=True, binding=binding,
     )

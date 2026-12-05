@@ -33,16 +33,8 @@ function Test-WslPolicySnapshot {
     return $true
 }
 
-function Restore-WslMirroredFirewall {
-    [CmdletBinding()]
-    param(
-        [Parameter(Mandatory)][System.Collections.IDictionary]$Baseline,
-        [Parameter(Mandatory)][System.Collections.IDictionary]$Candidate,
-        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$OwnedRules,
-        [Parameter(Mandatory)][scriptblock]$ReadPolicy,
-        [Parameter(Mandatory)][scriptblock]$RemoveOwnedRule,
-        [Parameter(Mandatory)][scriptblock]$SetInboundDefault
-    )
+function Assert-WslFirewallRollbackPreimage {
+    param($Baseline, $Candidate, $OwnedRules, $Actual)
 
     Assert-WslPolicySnapshot $Baseline
     Assert-WslPolicySnapshot $Candidate
@@ -65,9 +57,23 @@ function Restore-WslMirroredFirewall {
             throw 'candidate modified a pre-existing firewall rule'
         }
     }
-    if (-not (Test-WslPolicySnapshot $Candidate (& $ReadPolicy))) {
+    if (-not (Test-WslPolicySnapshot $Candidate $Actual)) {
         throw 'active rollback input differs from the reviewed candidate'
     }
+}
+
+function Restore-WslMirroredFirewall {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Baseline,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Candidate,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$OwnedRules,
+        [Parameter(Mandatory)][scriptblock]$ReadPolicy,
+        [Parameter(Mandatory)][scriptblock]$RemoveOwnedRule,
+        [Parameter(Mandatory)][scriptblock]$SetInboundDefault
+    )
+
+    Assert-WslFirewallRollbackPreimage $Baseline $Candidate $OwnedRules (& $ReadPolicy)
 
     foreach ($name in $OwnedRules) {
         & $RemoveOwnedRule $name | Out-Null

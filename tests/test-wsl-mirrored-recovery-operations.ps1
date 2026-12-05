@@ -25,6 +25,8 @@ $binding = @{
     BaselineBootUtc = '2026-01-01T00:00:00.0000000Z'
     PostSwitchBootUtc = $identity.BootUtc
     ConfigPath = $fixtureConfig
+    ConfigTargetPath = $fixtureConfig
+    RecoveryDistro = "FixtureLinux"
     BackupPath = 'C:\FixtureBackup'
     CandidateSha256 = 'b' * 64
     BackupSha256 = 'c' * 64
@@ -34,14 +36,28 @@ $binding = @{
 }
 $configDigest = $binding.CandidateSha256
 $calls = [System.Collections.Generic.List[string]]::new()
+$firewallDrift = $false
 
 function Get-WslRecoveryHostIdentity { [pscustomobject]$identity }
 function Get-RegularRestoreFile { param($Path); [pscustomobject]@{ FullName = $Path } }
-function Get-RestoreDigest { param($Path); $configDigest }
-function Get-WslMirroredFirewallFingerprint { param($PolicyStore); $policy }
+function Get-RestoreDigest { param($Path); if ($Path -eq $binding.BackupPath) { $binding.BackupSha256 } else { $configDigest } }
+function Get-WslRestoreTarget { param($AliasPath, $TargetPath); [pscustomobject]@{ FullName = $TargetPath } }
+function Get-WslMirroredFirewallFingerprint {
+    param($PolicyStore)
+    if ($firewallDrift -and $PolicyStore -eq 'PersistentStore') {
+        return @{ Inbound = 'Allow'; SettingsSha256 = 'a' * 64; Rules = @{} }
+    }
+    $policy
+}
 function Invoke-WslRecoveryShutdown { $calls.Add('shutdown') }
+function Get-WslRecoveryDistroBoot {
+    param($Distro)
+    Assert-Equal $Distro 'FixtureLinux'
+    $calls.Add('restart')
+    [pscustomobject]@{ Boot = '22222222-2222-4222-8222-222222222222'; Uptime = '0.50' }
+}
 function Restore-WslMirroredConfigBackup {
-    param($ConfigPath, $BackupPath, $ExpectedCandidateSha256, $ExpectedBackupSha256)
+    param($ConfigPath, $ConfigTargetPath, $BackupPath, $ExpectedCandidateSha256, $ExpectedBackupSha256)
     Assert-Equal $ConfigPath $fixtureConfig
     Assert-Equal $ExpectedCandidateSha256 ('b' * 64)
     Assert-Equal $ExpectedBackupSha256 ('c' * 64)
@@ -67,10 +83,17 @@ $binding.ConfigPath = $fixtureConfig
 Assert-Refuses { Invoke-WslMirroredRecoveryOperation shutdown-wsl $binding } 'refusing WSL shutdown before restored settings match'
 Assert-Equal $calls.Count 0
 
+$firewallDrift = $true
+Assert-Refuses { Invoke-WslMirroredRecoveryOperation preflight $binding } 'active rollback input differs from the reviewed candidate'
+Assert-Equal $calls.Count 0
+$firewallDrift = $false
+Assert-Equal (Invoke-WslMirroredRecoveryOperation preflight $binding) $true
 Assert-Equal (Invoke-WslMirroredRecoveryOperation restore-config $binding) $true
 Assert-Equal (Invoke-WslMirroredRecoveryOperation restore-firewall $binding) $true
 $configDigest = $binding.BackupSha256
 Assert-Equal (Invoke-WslMirroredRecoveryOperation verify-settings $binding) $true
 Assert-Equal (Invoke-WslMirroredRecoveryOperation shutdown-wsl $binding) $true
-Assert-Equal ($calls -join ',') 'config,firewall,shutdown'
+$witness = Invoke-WslMirroredRecoveryOperation restart-wsl $binding
+Assert-Equal $witness.Boot '22222222-2222-4222-8222-222222222222'
+Assert-Equal ($calls -join ',') 'config,firewall,shutdown,restart'
 Write-Output 'Windows recovery operation fixture passed'

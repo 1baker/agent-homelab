@@ -25,6 +25,22 @@ function Invoke-WslRecoveryShutdown {
     }
 }
 
+function Get-WslRecoveryDistroBoot {
+    param([string]$Distro)
+
+    if ($Distro -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$') {
+        throw 'invalid reviewed WSL distribution'
+    }
+    $wsl = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
+    $lines = @(& $wsl --distribution $Distro --exec /bin/cat /proc/sys/kernel/random/boot_id /proc/uptime)
+    if ($LASTEXITCODE -ne 0 -or $lines.Count -ne 2 -or
+        $lines[0] -cnotmatch '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' -or
+        $lines[1] -cnotmatch '^([0-9]{1,12}[.][0-9]{2}) [0-9]{1,16}[.][0-9]{2}$') {
+        throw 'restarted guest identity is uncertain'
+    }
+    [pscustomobject]@{ Boot = $lines[0]; Uptime = $Matches[1] }
+}
+
 function Assert-WslRecoveryOwner {
     param([System.Collections.IDictionary]$Binding)
 
@@ -42,7 +58,7 @@ function Assert-WslRecoveryOwner {
 function Test-WslRecoveryRestoredSettings {
     param([System.Collections.IDictionary]$Binding)
 
-    $config = Get-RegularRestoreFile $Binding.ConfigPath
+    $config = Get-WslRestoreTarget $Binding.ConfigPath $Binding.ConfigTargetPath
     if ((Get-RestoreDigest $config.FullName) -ine $Binding.BackupSha256) {
         return $false
     }
@@ -60,7 +76,7 @@ function Invoke-WslMirroredRecoveryOperation {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('restore-config', 'restore-firewall', 'verify-settings', 'shutdown-wsl')]
+        [ValidateSet('preflight', 'restore-config', 'restore-firewall', 'verify-settings', 'shutdown-wsl', 'restart-wsl')]
         [string]$Operation,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Binding
     )
@@ -68,9 +84,17 @@ function Invoke-WslMirroredRecoveryOperation {
     # The caller owns packet validation and the durable rollback reservation.
     Assert-WslRecoveryOwner $Binding
     switch ($Operation) {
+        'preflight' {
+            Assert-WslConfigRollbackPreflight $Binding.ConfigPath $Binding.ConfigTargetPath $Binding.BackupPath `
+                $Binding.CandidateSha256 $Binding.BackupSha256
+            Assert-WslMirroredFirewallPreflight $Binding.FirewallBaseline $Binding.FirewallCandidate $Binding.OwnedRules
+            return $true
+        }
         'restore-config' {
+            Assert-WslMirroredFirewallPreflight $Binding.FirewallBaseline $Binding.FirewallCandidate $Binding.OwnedRules
             $arguments = @{
                 ConfigPath = $Binding.ConfigPath
+                ConfigTargetPath = $Binding.ConfigTargetPath
                 BackupPath = $Binding.BackupPath
                 ExpectedCandidateSha256 = $Binding.CandidateSha256
                 ExpectedBackupSha256 = $Binding.BackupSha256
@@ -96,6 +120,12 @@ function Invoke-WslMirroredRecoveryOperation {
             }
             Invoke-WslRecoveryShutdown
             return $true
+        }
+        'restart-wsl' {
+            if (-not (Test-WslRecoveryRestoredSettings $Binding)) {
+                throw 'refusing WSL restart before restored settings match'
+            }
+            return Get-WslRecoveryDistroBoot $Binding.RecoveryDistro
         }
     }
 }
