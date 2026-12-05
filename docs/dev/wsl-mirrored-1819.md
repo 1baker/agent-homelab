@@ -162,3 +162,12 @@ A failed query is `unknown`. A successful empty query is `observed`
 with an empty list. An observed firewall setting still requires policy
 interpretation and independent exposure evidence. Keep the raw stdout in
 private custody. Avoid committing listener addresses, rules or identities.
+
+### Passive WSL baseline acquisition
+
+The WSL collector records networking mode, socket binds and available
+process owners, interface addresses, Docker publications and user-service
+state. It emits no process command lines, environment values, interface
+hardware addresses or service descriptions. Failed or unparseable
+sections stay unknown. Keep the actual snapshot with the private Windows
+evidence and compare both before running any service or exposure checks.
