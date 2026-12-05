@@ -216,3 +216,18 @@ before dispatch and reads it back after restoring persistent settings.
 Failure in either store stops the rollback sequence before WSL shutdown.
 It is exercised with stubbed NetSecurity cmdlets. The owner must bind and
 qualify the actual Windows launch, scope and preserved snapshots.
+
+### Private Windows rollback packet
+
+Pin the exact packet SHA-256, attempt, pre-switch Windows boot and
+approved exposure-scope digest in the owner launcher. The launcher supplies
+the independently observed post-switch Windows boot at execution. The
+reviewed packet can freeze before restart and can still be validated if
+WSL itself fails to boot. The packet references five local artifacts beside it:
+the NAT backup, mirrored candidate, persistent/effective firewall
+baseline and candidate, and approved exposure matrix. Verify each exact
+SHA-256 and keep the packet and artifacts in one owner-exclusive Windows
+directory. The validator rejects unapproved paths, alternate data stream
+syntax, reparse points, extra fields, stale boot identities and a
+mismatched networking mode. Treat validation as input admission only.
+The Windows supervisor still owns execution, effect readback and recovery.
