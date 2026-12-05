@@ -1,0 +1,103 @@
+# WSL mirrored networking cutover
+
+**State: OPEN**
+
+## Current state
+
+The existing NAT deployment remains the rollback baseline. Exact listener,
+forward, route and identity evidence belongs in the private operator inventory.
+Complete the service-to-consumer map and the owner-approved access list before
+sizing the live change. Chief owns the operational application and PM owns
+the restart. This plan defines the acceptance sequence for the later review
+of the plan and operator scripts.
+
+## Network alternatives
+
+| Mode | Benefit | Exposure and recovery |
+| --- | --- | --- |
+| NAT with hardened reverse tunnels | Retains existing host-to-guest and private reverse-relay paths. | Narrow inbound exposure, with explicit additional forwarding for selected devices. This is the rollback mode. |
+| Mirrored with explicit filters | Provides shared IPv4 localhost and supports the selected tailnet experience. | Wildcard guest binds can become reachable on additional interfaces if effective policy allows them. Qualify host/guest collisions, firewall merge behavior and both address families. |
+| NAT with a separate guest tailnet identity | Permits identity-based guest access while keeping NAT. | Adds another enrolled device and direct guest route. Limit any grant to the bastion to the minimum required path. |
+
+Mirrored is the selected target. Keep guest origins on loopback where
+supported and use a specifically scoped tailnet entry point for each
+approved service. Apply Hyper-V default-deny inbound policy to WSL and
+confirm the effective result, including merged host policy. A source-prefix
+restriction limits network scope. Tailscale grants restrict identities and
+destination ports. Validate both layers and keep Bastion identity separate
+from the operator's clients.
+[WSL networking](https://learn.microsoft.com/en-us/windows/wsl/networking)
+[Hyper-V firewall](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/hyper-v-firewall)
+[Tailscale grants](https://tailscale.com/docs/features/access-control/grants)
+
+## Owner inventory requirements
+
+- For each Windows and WSL listener, record protocol, bind family, port,
+  owner unit or process, consumer, existing delivery path and intended
+  exposure. Include wildcard and multicast sockets, Docker-published ports,
+  automatic localhost forwarding, other configured port forwarding, and
+  Windows-only origins consumed from WSL.
+- Separate approved tailnet paths, current Bastion loopback relays and
+  local-only services. Keep browser driver, CDP, VNC, database, developer
+  and agent-control origins local. Confirm which authenticated dashboard
+  and viewer route serves the intended browser before granting access.
+- Verify the code-generation UI and backend pair. A proposed tailnet-only
+  UI path uses protected transport and a user-provided key only after UI
+  handling and retention are qualified. Keep the backend process
+  environment keyless. A credential-injecting proxy needs separate review.
+- Keep unauthenticated model endpoints off the LAN and internet. Restrict
+  the approved tailnet model endpoint by identity and destination port.
+- For wildcard local-only listeners, identify their owning configuration
+  and use explicit loopback where supported. Apply the same rule to
+  approved private Docker host publishes. Preserve container-internal
+  routes and outbound transport.
+
+## Reverse relay hardening
+
+Preserve loopback-only binds on the bastion and migrate the approved relay
+units to a dedicated tunnel-only identity and key. Verify a key policy
+with `restrict`, `port-forwarding` and the exact approved
+`permitlisten` values, with no command or interactive session. Because
+`port-forwarding` re-enables forwarding after `restrict`, confirm the
+effective account policy allows remote forwarding only. Preserve the
+separate interactive access and recovery routes. Archive the affected
+configuration privately before applying a reviewed change. Test approved
+forwards and confirm unexpected remote listen requests are refused.
+[OpenSSH key format](https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT)
+[OpenSSH forwarding policy](https://man.openbsd.org/sshd_config.5#AllowTcpForwarding)
+
+## Verification and rollback
+
+1. Establish an owner baseline in NAT. Record effective firewall behavior,
+   tailnet grants, TCP and UDP inventory, Docker publications, relay targets,
+   and exact service ownership. Resolve known failed relays before marking
+   the baseline ready. Preserve unrelated startup holds.
+2. Rehearse the Windows-side rollback script with disposable inputs and
+   stubbed operations. Preserve the exact NAT backup, filter state and
+   affected rebinding configuration. A separate Windows supervisor must
+   retain the recovery path when WSL goes away. Missing, expired or failed
+   required checks trigger rollback once. Verify restored settings and
+   service readback after the authorized recovery action.
+3. Obtain two Native reviews at the same frozen plan-and-script revision
+   before the live application. Chief stages the approved identity grants,
+   filters and owner-approved rebinds. PM coordinates the quiet window and
+   restart. Chief restores exact thread identities once.
+4. Replay the baseline after restart. Check listener continuity, Windows and
+   WSL localhost, authenticated dashboard and viewer, approved browser and
+   agent status calls, lab-clock path, all reverse relays, model health and
+   any registered capture and memory tools. Require the intended display
+   owner, an idle healthy driver and clean CDP readback before accepting
+   graphical service recovery. A historical display crash followed by CDP
+   refusal calls for display qualification before the downstream check.
+5. Exercise a bounded approved endpoint matrix. From an approved tailnet
+   client, verify the intended authenticated paths. From a LAN client
+   outside the tailnet, verify direct access is denied. From the bastion,
+   verify its intended relay paths and denial of unrelated direct paths.
+   Capture evidence for both IP families where supported. Missing evidence
+   stays unknown and cannot pass a required check.
+6. Keep the rollout open until Chief posts complete readback, the prescribed
+   rollback criteria pass and the operator confirms the phone workflow.
+
+The listener acquisition code, executable checklist, rollback rehearsal and
+live readback are separate reviewable slices. This Source plan records no
+live execution or environmental acceptance.
