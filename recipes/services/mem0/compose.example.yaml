@@ -1,0 +1,49 @@
+# Planning example. Supply reviewed immutable image digests and private runtime inputs.
+name: mem0-example
+services:
+  gateway:
+    image: ${MEM0_GATEWAY_IMAGE:?set a reviewed gateway image digest}
+    ports:
+      - "127.0.0.1:18732:8080"
+    networks: [ingress, application]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+  dashboard:
+    image: ${MEM0_DASHBOARD_IMAGE:?set a reviewed dashboard image digest}
+    environment:
+      NEXT_PUBLIC_API_URL: /mem0-api
+      API_INTERNAL_URL: http://mem0:8000
+      NEXT_TELEMETRY_DISABLED: "1"
+    networks: [application]
+    security_opt: [no-new-privileges:true]
+  mem0:
+    image: ${MEM0_SERVER_IMAGE:?set a reviewed API image digest}
+    env_file:
+      - ${MEM0_PRIVATE_RUNTIME_ENV:?set the runtime-only API env file path}
+    environment:
+      AUTH_DISABLED: "false"
+      MEM0_TELEMETRY: "false"
+      APP_DB_NAME: mem0_app
+      DASHBOARD_URL: ${MEM0_APPROVED_DASHBOARD_URL:?set the approved dashboard origin}
+    networks: [application, state]
+    security_opt: [no-new-privileges:true]
+  postgres:
+    image: ${MEM0_POSTGRES_IMAGE:?set a reviewed pgvector image digest}
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/mem0_postgres_password
+      POSTGRES_DB: mem0_app
+    secrets: [mem0_postgres_password]
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [state]
+networks:
+  ingress: {}
+  application:
+    internal: true
+  state:
+    internal: true
+volumes:
+  postgres_data: {}
+secrets:
+  mem0_postgres_password:
+    file: ${MEM0_POSTGRES_PASSWORD_FILE:?set the private DB password file path}
