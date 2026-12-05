@@ -3,6 +3,7 @@ import io
 import json
 import stat
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from dataclasses import replace
 from ipaddress import IPv4Network
 from pathlib import Path
@@ -19,7 +20,6 @@ from agent_homelab.tailnet_binding_plan import (
     ApprovedService,
     BindingPlanError,
     ObservedIngress,
-    OccupiedPortOwner,
     OptionAApproval,
     plan_tailnet_bindings,
 )
@@ -35,7 +35,7 @@ class TailnetBindingPlanTests(TestCase):
         )
         self.observations = (
             ObservedIngress("model", "home", "127.0.0.1", 4101, ("/api",)),
-            ObservedIngress("browser", "home", "127.0.0.1", 4100, ("/viewer", "/"), 10444),
+            ObservedIngress("browser", "home", "127.0.0.1", 4100, ("/viewer", "/")),
         )
 
     def plan(self, *, approved=None, observations=None, **kwargs):
@@ -44,7 +44,6 @@ class TailnetBindingPlanTests(TestCase):
             "address": "192.0.2.10",
             "port_range": (10443, 10446),
             "occupied_ports": (10443, 10444),
-            "occupied_port_owners": (OccupiedPortOwner(10444, "browser", 4100),),
             **kwargs,
         }
         return plan_tailnet_bindings(
@@ -53,11 +52,11 @@ class TailnetBindingPlanTests(TestCase):
             **inputs,
         )
 
-    def test_preserves_incumbent_and_allocates_lowest_unreserved_port(self):
+    def test_allocates_lowest_new_ports(self):
         plan = self.plan()
         self.assertEqual(
             [(row.service, row.address, row.port) for row in plan],
-            [("browser", "192.0.2.10", 10444), ("model", "192.0.2.10", 10445)],
+            [("browser", "192.0.2.10", 10445), ("model", "192.0.2.10", 10446)],
         )
         self.assertEqual(plan[0].paths, ("/", "/viewer"))
         self.assertEqual(plan[0].origin_port, 4100)
@@ -84,40 +83,20 @@ class TailnetBindingPlanTests(TestCase):
             ):
                 self.plan(observations=(model, observation))
 
-    def test_refuses_unreported_or_colliding_incumbent(self):
+    def test_refuses_explicit_incumbent_free_occupied_or_reserved(self):
         model, browser = self.observations
-        with self.assertRaisesRegex(BindingPlanError, "incumbent_port_unqualified"):
-            self.plan(occupied_ports=(10443,), reserved_ports=(10444,), occupied_port_owners=())
-        with self.assertRaisesRegex(BindingPlanError, "incumbent_port_conflict"):
-            self.plan(observations=(replace(model, tailnet_port=10444), browser))
+        for port in (10443, 10444, 10446):
+            with self.subTest(port=port), self.assertRaisesRegex(BindingPlanError, "incumbent_reuse_disallowed"):
+                self.plan(observations=(model, replace(browser, tailnet_port=port)), reserved_ports=(10446,))
 
     def test_refuses_duplicate_origin_that_could_serve_unrelated_routes(self):
         model, browser = self.observations
         with self.assertRaisesRegex(BindingPlanError, "ingress_origin_conflict"):
             self.plan(observations=(replace(model, origin_port=browser.origin_port), browser))
 
-    def test_skips_declared_ports_that_are_not_observed_as_occupied(self):
-        browser, model = self.plan(reserved_ports=(10445,))
-        self.assertEqual((browser.port, model.port), (10444, 10446))
-
-    def test_refuses_incumbent_on_reserved_port_without_owner_join(self):
-        with self.assertRaisesRegex(BindingPlanError, "incumbent_port_reserved"):
-            self.plan(reserved_ports=(10444,))
-
-    def test_retains_reserved_incumbent_only_when_both_owners_match(self):
-        owner = OccupiedPortOwner(10444, "browser", 4100)
-        browser, _ = self.plan(reserved_ports=(10444,), reservation_owners=(owner,))
-        self.assertEqual(browser.port, 10444)
-        for other in (replace(owner, service="model"), replace(owner, origin_port=4101)):
-            with self.subTest(owner=other), self.assertRaisesRegex(BindingPlanError, "incumbent_port_reserved"):
-                self.plan(reserved_ports=(10444,), reservation_owners=(other,))
-        with self.assertRaisesRegex(BindingPlanError, "incumbent_owner_unqualified"):
-            self.plan(reserved_ports=(10444,), reservation_owners=(owner,), occupied_port_owners=())
-
-    def test_refuses_unknown_or_wrong_incumbent_port_owner(self):
-        for owners in ((), (OccupiedPortOwner(10444, "other", 4100),)):
-            with self.subTest(owners=owners), self.assertRaisesRegex(BindingPlanError, "incumbent_owner_unqualified"):
-                self.plan(occupied_port_owners=owners)
+    def test_refuses_when_only_occupied_or_reserved_ports_remain(self):
+        with self.assertRaisesRegex(BindingPlanError, "tailnet_port_unavailable"):
+            self.plan(reserved_ports=(10445, 10446))
 
     def test_refuses_outside_ipv4_tailnet_and_exhausted_ports(self):
         with self.assertRaisesRegex(BindingPlanError, "tailnet_address_invalid"):
@@ -135,15 +114,22 @@ class TailnetInventoryRenderTests(TestCase):
         self.approval_record = {
             "scope": "option-a", "account": "operator@example.invalid",
             "services": [
-                {"service": "browser", "paths": ["/", "/guacamole"]},
-                {"service": "model", "paths": ["/api"]},
-                {"service": "capture", "paths": ["/"]},
+                {"service": "browser", "paths": ["/", "/guacamole"], "rules": [
+                    "Host(`browser.example.net`)", "Host(`browser.example.net`) && PathPrefix(`/guacamole`)",
+                ]},
+                {"service": "model", "paths": ["/api"], "rules": ["Host(`model.example.net`) && Path(`/api`)"]},
+                {"service": "capture", "paths": ["/"], "rules": ["Host(`capture.example.net`)"]},
             ],
         }
         self.approval_bytes = json.dumps(self.approval_record).encode()
         digest = hashlib.sha256(self.approval_bytes).hexdigest()
         self.approval = OptionAApproval.from_record(self.approval_record, digest)
         self.example = yaml.safe_load((Path(__file__).parent / "fixtures" / "tunnel.yaml").read_text())
+        browser = self.example["services"]["browser"]
+        browser["public"].pop("aliases")
+        browser["public"]["entrypoint"] = "viewer"
+        edge = self.example["nodes"]["edge"]["edge"]
+        edge["entrypoints"]["viewer"] = {"port": 4100, "health_probe": False}
         self.example["tailnet_binding_plan"] = {
             "node": "edge",
             "address": "192.0.2.10",
@@ -219,25 +205,79 @@ class TailnetInventoryRenderTests(TestCase):
             self.assertEqual(plan["drifted_nodes"], ["edge"])
             self.assertFalse(destination.exists())
 
-    def test_reserved_incumbent_requires_exclusive_matching_entrypoint(self):
-        edge = self.example["nodes"]["edge"]["edge"]
-        edge["entrypoints"]["apps"]["tailnet_https_port"] = 10444
+    def test_refuses_added_same_service_route_or_oauth_router(self):
+        browser = self.example["services"]["browser"]
+        extra = deepcopy(browser["path_routes"][0])
+        extra.update(name="other", path_prefix="/other")
+        browser["path_routes"].append(extra)
+        self.assert_scope_refused("effective_listener_paths_mismatch")
+        browser["path_routes"].pop()
+        browser["public"]["oauth_mcp"] = deepcopy(self.example["services"]["notes"]["public"]["oauth_mcp"])
+        del self.example["services"]["notes"]["public"]["oauth_mcp"]
+        self.assert_scope_refused("effective_listener_paths_mismatch")
+
+    def test_refuses_wildcard_alias_and_literal_host_expansion(self):
+        public = self.example["services"]["browser"]["public"]
+        public["aliases"] = ["*.example.net"]
+        self.assert_scope_refused("effective_listener_routes_opaque")
+        public["aliases"] = ["other.example.net"]
+        self.assert_scope_refused("effective_listener_scope_not_approved")
+
+    def test_refuses_shared_or_hostless_listener(self):
+        notes = self.example["services"]["notes"]["public"]
+        notes["entrypoint"] = "viewer"
+        self.assert_scope_refused("effective_listener_shared_or_unqualified")
+        notes["entrypoint"] = "apps"
+        del self.example["nodes"]["edge"]["edge"]["entrypoints"]["viewer"]["health_probe"]
+        self.assert_scope_refused("effective_listener_routes_opaque")
+
+    def test_refuses_occupied_and_declared_reserved_destination_range(self):
+        self.example["nodes"]["edge"]["edge"]["entrypoints"]["apps"]["tailnet_https_port"] = 10444
         plan = self.example["tailnet_binding_plan"]
-        origin = edge["entrypoints"]["apps"]["port"]
-        plan["observed"][0].update(tailnet_port=10444, origin_port=origin)
-        plan["occupied_ports"].append(10444)
-        plan["occupied_port_owners"] = [{"port": 10444, "service": "browser", "origin_port": origin}]
+        plan["port_range"] = [10443, 10444]
+        self.assert_scope_refused("tailnet_port_unavailable")
+        plan["observed"][0]["tailnet_port"] = 10444
+        self.assert_scope_refused("incumbent_reuse_disallowed")
+
+    def test_refuses_existing_serve_mapping_on_selected_origin(self):
+        self.example["nodes"]["edge"]["edge"]["entrypoints"]["viewer"]["tailnet_https_port"] = 12000
+        self.assert_scope_refused("incumbent_reuse_disallowed")
+
+    def test_direct_default_entrypoint_uses_rendered_websecure(self):
+        fixture = Path(__file__).parent / "fixtures" / "direct.yaml"
+        direct = yaml.safe_load(fixture.read_text())
+        direct["services"]["browser"] = direct["services"].pop("hello")
+        direct["services"]["browser"]["public"]["hostname"] = "browser.example.net"
+        direct["tailnet_binding_plan"] = self.example["tailnet_binding_plan"]
+        plan = direct["tailnet_binding_plan"]
+        plan["node"] = "homelab"
+        plan["approved"][0]["paths"] = ["/"]
+        plan["observed"][0].update(node="homelab", origin_port=443, paths=["/"])
+        row = self.approval_record["services"][0]
+        row.update(paths=["/"], rules=["Host(`browser.example.net`)"])
+        approval = OptionAApproval.from_record(self.approval_record, "f" * 64)
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            inventory, output = root / "inventory.yaml", root / "rendered"
+            inventory.write_text(yaml.safe_dump(direct))
+            render_inventory(load_inventory(inventory), output, approval=approval)
+            record = json.loads((output / "tailnet-bindings.json").read_text())
+            self.assertEqual(record["bindings"][0]["listener"]["entrypoint"], "websecure")
+            row.update(paths=["/api"], rules=["Host(`browser.example.net`) && Path(`/api`)"])
+            plan["approved"][0]["paths"] = plan["observed"][0]["paths"] = ["/api"]
+            inventory.write_text(yaml.safe_dump(direct))
+            narrower = OptionAApproval.from_record(self.approval_record, "e" * 64)
+            with self.assertRaisesRegex(InventoryError, "effective_listener_paths_mismatch"):
+                render_inventory(load_inventory(inventory), output, approval=narrower)
+
+    def assert_scope_refused(self, reason):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
             inventory, output = root / "inventory.yaml", root / "rendered"
             inventory.write_text(yaml.safe_dump(self.example))
-            with self.assertRaisesRegex(InventoryError, "incumbent_port_reserved"):
+            with self.assertRaisesRegex(InventoryError, reason):
                 render_inventory(load_inventory(inventory), output, approval=self.approval)
-            del self.example["services"]["notes"]
-            inventory.write_text(yaml.safe_dump(self.example))
-            render_inventory(load_inventory(inventory), output, approval=self.approval)
-            record = json.loads((output / "tailnet-bindings.json").read_text())
-            self.assertEqual(record["bindings"][0]["port"], 10444)
+            self.assertFalse(output.exists())
 
     def test_documented_cli_flow_shares_private_paths_and_approval(self):
         with TemporaryDirectory() as scratch:
@@ -288,6 +328,14 @@ class TailnetInventoryRenderTests(TestCase):
                 self.assertIn("BINDINGS_RENDER_MISMATCH", errors.getvalue())
                 self.assertFalse(candidate.exists())
                 artifact.write_bytes(original)
+                self.example["services"]["browser"]["public"]["headers"] = {"contentTypeNosniff": True}
+                inventory.write_text(yaml.safe_dump(self.example))
+                with redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(main([*candidate_args, "--bindings-sha256", digest]), 2)
+                self.assertIn("BINDINGS_RENDER_MISMATCH", errors.getvalue())
+                self.assertFalse(candidate.exists())
+                del self.example["services"]["browser"]["public"]["headers"]
+                inventory.write_text(yaml.safe_dump(self.example))
                 self.assertEqual(main([*candidate_args, "--bindings-sha256", digest]), 0)
             self.assertIn(b'"tcp:10444"', candidate.read_bytes())
 

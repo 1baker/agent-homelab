@@ -5,11 +5,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_homelab import tailscale_policy
+from agent_homelab.model import Inventory
 from agent_homelab.tailnet_binding_plan import OptionAApproval
-from agent_homelab.tailnet_policy_candidate import CandidateError, render_policy_candidate
+from agent_homelab.tailnet_policy_candidate import CandidateError, decode_binding_record, render_policy_candidate
 
 
 class TailnetPolicyCandidateTests(TestCase):
@@ -19,9 +20,9 @@ class TailnetPolicyCandidateTests(TestCase):
         self.approval_record = {
             "scope": "option-a", "account": "operator@example.invalid",
             "services": [
-                {"service": "browser", "paths": ["/"]},
-                {"service": "model", "paths": ["/api"]},
-                {"service": "capture", "paths": ["/"]},
+                {"service": "browser", "paths": ["/"], "rules": ["Host(`browser.example.net`)"]},
+                {"service": "model", "paths": ["/api"], "rules": ["Host(`model.example.net`) && Path(`/api`)"]},
+                {"service": "capture", "paths": ["/"], "rules": ["Host(`capture.example.net`)"]},
             ],
         }
         self.approval_bytes = json.dumps(self.approval_record).encode()
@@ -33,8 +34,10 @@ class TailnetPolicyCandidateTests(TestCase):
         "schema_version": 1,
         "account": "operator@example.invalid",
         "bindings": [
-            {"address": "192.0.2.10", "port": 10445, "protocol": "tcp", "service": "model", "paths": ["/api"]},
-            {"address": "192.0.2.10", "port": 10443, "protocol": "tcp", "service": "browser", "paths": ["/"]},
+            {"address": "192.0.2.10", "port": 10445, "protocol": "tcp", "service": "model", "paths": ["/api"],
+             "listener": {"routes": {"Host(`model.example.net`) && Path(`/api`)": {}}}},
+            {"address": "192.0.2.10", "port": 10443, "protocol": "tcp", "service": "browser", "paths": ["/"],
+             "listener": {"routes": {"Host(`browser.example.net`)": {}}}},
         ],
     }
 
@@ -121,16 +124,21 @@ class TailnetPolicyCandidateTests(TestCase):
             raw = json.dumps(self.bindings).encode()
             tailscale_policy._private_write(bindings, raw)
             candidate = root / "candidate.hujson"
-            with patch.object(tailscale_policy, "PolicyClient", side_effect=AssertionError("provider access")):
+            inventory = Mock(spec=Inventory)
+            with (
+                patch.object(tailscale_policy, "PolicyClient", side_effect=AssertionError("provider access")),
+                patch("agent_homelab.render.validate_tailnet_bindings", return_value=raw) as compile_bindings,
+            ):
                 with self.assertRaisesRegex(tailscale_policy.PolicyError, "BINDINGS_HASH_MISMATCH"):
                     tailscale_policy.prepare_policy_candidate(
-                        snapshot, bindings, "0" * 64, candidate, approval=self.approval, expected_bindings=raw,
+                        snapshot, bindings, "0" * 64, candidate, inventory=inventory, approval=self.approval,
                     )
                 self.assertFalse(candidate.exists())
                 result = tailscale_policy.prepare_policy_candidate(
                     snapshot, bindings, hashlib.sha256(raw).hexdigest(), candidate,
-                    approval=self.approval, expected_bindings=raw,
+                    inventory=inventory, approval=self.approval,
                 )
+            compile_bindings.assert_called_once_with(inventory, self.approval)
             self.assertEqual(result["etag"], '"fixture-1"')
             self.assertEqual(result["candidate_sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
             self.assertEqual(
@@ -147,11 +155,7 @@ class TailnetPolicyCandidateTests(TestCase):
             self.assertEqual(planned["candidate_sha256"], result["candidate_sha256"])
             self.assertEqual(planned["etag"], result["etag"])
 
-            malformed = root / "malformed.json"
-            raw = b'{"account":"one@example.invalid","account":"two@example.invalid"}'
-            tailscale_policy._private_write(malformed, raw)
-            with self.assertRaisesRegex(tailscale_policy.PolicyError, "BINDINGS_INVALID"):
-                tailscale_policy.prepare_policy_candidate(
-                    snapshot, malformed, hashlib.sha256(raw).hexdigest(), root / "refused.hujson",
-                    approval=self.approval, expected_bindings=raw,
-                )
+    def test_binding_decoder_rejects_duplicate_keys(self):
+        raw = b'{"account":"one@example.invalid","account":"two@example.invalid"}'
+        with self.assertRaisesRegex(CandidateError, "bindings_invalid"):
+            decode_binding_record(raw)

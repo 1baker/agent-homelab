@@ -121,11 +121,21 @@ inventories require no migration and render the same files without this block.
 Validate and render with a separate private Option A approval record.
 It contains `scope` with value `option-a`, the independently approved
 `account`, and the three distinct approved `services` with their exact
-`service` identifiers and `paths`. The owner supplies its verified digest
+`service` identifiers, `paths`, and exact renderer `rules` for each literal
+host and path matcher. A bare `Host` rule covers every path on that literal
+host and requires explicit approval of that rule and `/`. Earlier draft
+approval records must add separately reviewed `rules` before use. The owner supplies its verified digest
 via `--tailnet-approval-sha256` and the file via `--tailnet-approval` to
 both `validate` and `render`. Use an absolute private output directory
 outside Git for this render. The approval record must come from the recorded
 decision, independently of the inventory and rendered binding artifact.
+
+The planner allocates only new ports and refuses incumbent destinations and
+shared or opaque origin listeners. A tunnel listener with `health_probe: false`
+excludes the hostless health route and can be independently qualified for one
+service. Inventory schema version 1 still enables health probes by default.
+When opting a dedicated listener out, keep any operational health checks on
+a separate entrypoint that retains the default.
 
 Keep the rendered artifact and the saved policy snapshot in private
 directories outside Git. Reuse the same inventory, its rendered binding

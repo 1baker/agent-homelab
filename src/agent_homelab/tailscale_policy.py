@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .model import InventoryError, load_inventory
+from .model import Inventory, InventoryError, load_inventory
 from .tailnet_binding_plan import BindingPlanError, OptionAApproval
 from .tailnet_policy_candidate import CandidateError, decode_binding_record, render_policy_candidate
 
@@ -381,14 +381,16 @@ def prepare_policy_candidate(
     bindings_sha256: str,
     candidate: str | Path,
     *,
+    inventory: Inventory,
     approval: OptionAApproval,
-    expected_bindings: bytes | None,
 ) -> dict[str, Any]:
     """Prepare private candidate bytes without loading credentials or calling the provider."""
+    from .render import validate_tailnet_bindings
+
     binding_bytes = _private_read(bindings)
     if not SHA_RE.fullmatch(bindings_sha256) or _sha(binding_bytes) != bindings_sha256:
         raise PolicyError("BINDINGS_HASH_MISMATCH")
-    if binding_bytes != expected_bindings:
+    if binding_bytes != validate_tailnet_bindings(inventory, approval):
         raise PolicyError("BINDINGS_RENDER_MISMATCH")
     baseline, manifest = _snapshot(snapshot)
     try:
@@ -619,13 +621,10 @@ def run(args: argparse.Namespace) -> int:
         if args.tailscale_command == "enroll":
             result = enroll(args.credential_file)
         elif args.tailscale_command == "candidate":
-            from .render import validate_tailnet_bindings
-
             approval = read_option_a_approval(args.approval, args.approval_sha256)
-            expected_bindings = validate_tailnet_bindings(load_inventory(args.inventory), approval)
             result = prepare_policy_candidate(
                 args.snapshot, args.bindings, args.bindings_sha256, args.candidate,
-                approval=approval, expected_bindings=expected_bindings,
+                inventory=load_inventory(args.inventory), approval=approval,
             )
         else:
             settings = Settings.from_inventory(args.inventory)

@@ -20,11 +20,12 @@ class BindingPlanError(ValueError):
 class ApprovedService:
     service: str
     paths: tuple[str, ...]
+    rules: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class OptionAApproval:
-    """The independently selected account and three service/path scopes."""
+    """The independently selected account and three effective route scopes."""
 
     account: str
     services: tuple[ApprovedService, ...]
@@ -38,9 +39,15 @@ class OptionAApproval:
             account, rows = record["account"], record["services"]
             if not _ACCOUNT.fullmatch(account) or not isinstance(rows, list) or len(rows) != 3:
                 raise ValueError
-            if any(not isinstance(row, dict) or not isinstance(row.get("paths"), list) for row in rows):
+            if any(
+                not isinstance(row, dict) or set(row) != {"service", "paths", "rules"}
+                or not isinstance(row["paths"], list) or not isinstance(row["rules"], list)
+                for row in rows
+            ):
                 raise ValueError
-            services = tuple(ApprovedService(row["service"], _paths(tuple(row["paths"]))) for row in rows)
+            services = tuple(
+                ApprovedService(row["service"], _paths(tuple(row["paths"])), _rules(row["rules"])) for row in rows
+            )
             if len({item.service for item in services}) != 3 or any(
                 not re.fullmatch(r"[a-z0-9][a-z0-9-]*", item.service) for item in services
             ):
@@ -49,19 +56,20 @@ class OptionAApproval:
             raise BindingPlanError("option_a_approval_invalid") from exc
         return cls(account, services, digest)
 
-    def require(self, account: str, requested: Iterable[ApprovedService]) -> None:
+    def require_selection(self, account: str, requested: Iterable[ApprovedService]) -> None:
         if account != self.account:
             raise BindingPlanError("option_a_account_not_approved")
+        scopes = {scope.service: scope.paths for scope in self.services}
         for item in requested:
-            if ApprovedService(item.service, _paths(item.paths)) not in self.services:
+            if scopes.get(item.service) != _paths(item.paths):
                 raise BindingPlanError("option_a_service_not_approved")
 
-
-@dataclass(frozen=True)
-class OccupiedPortOwner:
-    port: int
-    service: str
-    origin_port: int
+    def require(self, account: str, requested: Iterable[ApprovedService]) -> None:
+        items = tuple(requested)
+        self.require_selection(account, items)
+        rules = {scope.service: scope.rules for scope in self.services}
+        if any(rules[item.service] != item.rules for item in items):
+            raise BindingPlanError("effective_listener_scope_not_approved")
 
 
 @dataclass(frozen=True)
@@ -103,6 +111,12 @@ def _paths(values: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted(values))
 
 
+def _rules(values: list[str]) -> tuple[str, ...]:
+    if not values or any(not isinstance(rule, str) or not rule for rule in values) or len(set(values)) != len(values):
+        raise BindingPlanError("option_a_rules_invalid")
+    return tuple(sorted(values))
+
+
 def plan_tailnet_bindings(
     approved: Iterable[ApprovedService],
     observations: Iterable[ObservedIngress],
@@ -112,8 +126,6 @@ def plan_tailnet_bindings(
     port_range: tuple[int, int],
     occupied_ports: Iterable[int],
     reserved_ports: Iterable[int] = (),
-    occupied_port_owners: Iterable[OccupiedPortOwner] = (),
-    reservation_owners: Iterable[OccupiedPortOwner] = (),
 ) -> tuple[TailnetBinding, ...]:
     """Plan from complete observations for the selected node and its TCP ports.
 
@@ -133,27 +145,12 @@ def plan_tailnet_bindings(
         or any(not _port(port) for port in (*ports, *reserved))
     ):
         raise BindingPlanError("tailnet_ports_invalid")
-    occupied = set(ports)
-    owners = tuple(occupied_port_owners)
-    owner_by_port = {owner.port: owner for owner in owners}
-    if len(owner_by_port) != len(owners) or any(
-        not _port(owner.port) or not _port(owner.origin_port) or owner.port not in occupied for owner in owners
-    ):
-        raise BindingPlanError("incumbent_owner_evidence_invalid")
-
-    reservations = tuple(reservation_owners)
-    reserved_owner_by_port = {owner.port: owner for owner in reservations}
-    if len(reserved_owner_by_port) != len(reservations) or any(
-        owner.port not in reserved or not _port(owner.origin_port) for owner in reservations
-    ):
-        raise BindingPlanError("reservation_owner_evidence_invalid")
-
     approvals = sorted(approved, key=lambda item: item.service)
     if not approvals or len({item.service for item in approvals}) != len(approvals):
         raise BindingPlanError("approved_services_invalid")
     evidence = tuple(observations)
     origins = Counter((item.node, item.origin_host, item.origin_port) for item in evidence)
-    incumbents = Counter(item.tailnet_port for item in evidence if item.node == node and item.tailnet_port is not None)
+    incumbents = {item.tailnet_port for item in evidence if item.node == node and item.tailnet_port is not None}
 
     selections = []
     for approval in approvals:
@@ -169,24 +166,15 @@ def plan_tailnet_bindings(
             raise BindingPlanError("ingress_scope_mismatch")
         if origins[(node, ingress.origin_host, ingress.origin_port)] != 1:
             raise BindingPlanError("ingress_origin_conflict")
-        incumbent = ingress.tailnet_port
-        if incumbent is not None:
-            if not _port(incumbent) or incumbent not in occupied or not lower <= incumbent <= upper:
-                raise BindingPlanError("incumbent_port_unqualified")
-            if incumbents[incumbent] != 1:
-                raise BindingPlanError("incumbent_port_conflict")
-            expected_owner = OccupiedPortOwner(incumbent, approval.service, ingress.origin_port)
-            if incumbent in reserved and reserved_owner_by_port.get(incumbent) != expected_owner:
-                raise BindingPlanError("incumbent_port_reserved")
-            if owner_by_port.get(incumbent) != expected_owner:
-                raise BindingPlanError("incumbent_owner_unqualified")
+        if ingress.tailnet_port is not None:
+            raise BindingPlanError("incumbent_reuse_disallowed")
         selections.append((approval.service, ingress, paths))
 
-    unavailable = occupied | set(reserved) | set(incumbents)
+    unavailable = set(ports) | set(reserved) | incumbents
     free_ports = (port for port in range(lower, upper + 1) if port not in unavailable)
     bindings = []
     for service, ingress, paths in selections:
-        port = ingress.tailnet_port if ingress.tailnet_port is not None else next(free_ports, None)
+        port = next(free_ports, None)
         if port is None:
             raise BindingPlanError("tailnet_port_unavailable")
         bindings.append(TailnetBinding(service, node, str(destination), port, ingress.origin_port, paths))

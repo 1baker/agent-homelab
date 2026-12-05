@@ -192,7 +192,8 @@
             "required": ["port"],
             "properties": {
               "port": {"type": "integer", "minimum": 1, "maximum": 65535},
-              "tailnet_https_port": {"type": "integer", "minimum": 1, "maximum": 65535}
+              "tailnet_https_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+              "health_probe": {"type": "boolean", "default": true}
             }
           }
         },

@@ -178,10 +178,14 @@ def render_policy_candidate(baseline: bytes, bindings: dict, approval: OptionAAp
     if bindings.get("approval_sha256") != approval.sha256:
         raise CandidateError("option_a_binding_approval_mismatch")
     try:
-        if any(not isinstance(row.get("paths"), list) for row in bindings["bindings"]):
-            raise BindingPlanError("option_a_paths_invalid")
+        if any(
+            not isinstance(row.get("paths"), list) or not isinstance(row["listener"]["routes"], dict)
+            for row in bindings["bindings"]
+        ):
+            raise BindingPlanError("option_a_routes_invalid")
         approval.require(bindings["account"], (
-            ApprovedService(row["service"], tuple(row["paths"])) for row in bindings["bindings"]
+            ApprovedService(row["service"], tuple(row["paths"]), tuple(sorted(row["listener"]["routes"])))
+            for row in bindings["bindings"]
         ))
     except (KeyError, TypeError, BindingPlanError) as exc:
         raise CandidateError("option_a_binding_scope_unqualified") from exc
