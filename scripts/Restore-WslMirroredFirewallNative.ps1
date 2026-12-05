@@ -47,6 +47,7 @@ function Restore-WslMirroredFirewallNative {
     )
     Assert-WslMirroredFirewallPreflight $Baseline $Candidate $OwnedRules
 
+    $expectedInboundDefault = @{ NotConfigured = 0; Allow = 2; Block = 4 }[$Candidate.PersistentStore.Inbound]
     $binding = @{
         Baseline = $Baseline.PersistentStore
         Candidate = $Candidate.PersistentStore
@@ -59,6 +60,11 @@ function Restore-WslMirroredFirewallNative {
         }
         SetInboundDefault = {
             param($Action)
+            $settingsReadback = @(Get-NetFirewallHyperVVMSetting -Name $script:WslCreatorId -PolicyStore PersistentStore -ErrorAction Stop)
+            if ($settingsReadback.Count -ne 1 -or $null -eq $settingsReadback[0].DefaultInboundAction -or
+                [int]$settingsReadback[0].DefaultInboundAction -ne $expectedInboundDefault) {
+                throw 'inbound default drifted immediately before restore'
+            }
             Set-NetFirewallHyperVVMSetting -Name $script:WslCreatorId -DefaultInboundAction $Action -ErrorAction Stop
         }
     }

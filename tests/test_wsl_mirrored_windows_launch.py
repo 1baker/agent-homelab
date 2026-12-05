@@ -35,6 +35,11 @@ class WindowsLaunchTests(unittest.TestCase):
         self.post_boot, boot_time = MODULE["_boot_id"](SID, NEW)
         self.now = boot_time + 20
         self.calls = []
+        self.elapsed = 0
+        self.wall_step = 0
+        self.collector_delay = 0
+        self.shutdown_completed = False
+        self.budgets = []
         self.proof = True
         self.stale_proof = False
         self.fail_shutdown = False
@@ -100,12 +105,15 @@ class WindowsLaunchTests(unittest.TestCase):
             self.calls.append("shutdown")
             self.started_shutdown_at = self.now
             self.now += 6
-            return not self.fail_shutdown
+            self.elapsed += 6
+            self.shutdown_completed = not self.fail_shutdown
+            return self.shutdown_completed
 
         def restart(remaining):
-            self.assertEqual(remaining, 4)
+            self.budgets.append(("restart", remaining))
             self.calls.append("restart")
             self.now += 1
+            self.elapsed += 1
             return json.dumps({"Boot": self.witnessed_boot, "Uptime": self.uptime}).encode()
 
         return SimpleNamespace(
@@ -118,8 +126,9 @@ class WindowsLaunchTests(unittest.TestCase):
         self.calls.append("collector")
         self.assertEqual(source, self.collector)
         self.assertGreater(timeout, 0)
+        self.budgets.append(("collector", timeout))
         challenge = json.loads(challenge_path.read_text())
-        self.assertGreater(challenge["issued_at"], self.started_shutdown_at)
+        self.assertEqual(challenge["issued_at"], self.now)
         if not self.proof:
             return {}
         result = self.receipt("baseline", self.witnessed_boot)
@@ -127,6 +136,7 @@ class WindowsLaunchTests(unittest.TestCase):
             result[key] = challenge[key]
         if self.stale_proof:
             result["observed_at"] = self.started_shutdown_at
+        self.elapsed += self.collector_delay
         return result
 
     def witness_post_switch(self):
@@ -141,17 +151,19 @@ class WindowsLaunchTests(unittest.TestCase):
         def pause(seconds):
             self.now += seconds
 
-        def clock():
-            if self.expire_recovery and self.calls and self.calls[-1] == "shutdown":
-                value = self.now
-                self.now += 5
-                return value
-            return self.now
+        def monotonic():
+            value = self.elapsed
+            if self.shutdown_completed:
+                self.shutdown_completed = False
+                self.now += self.wall_step
+                if self.expire_recovery:
+                    self.elapsed += 5
+            return value
 
         return MODULE["launch"](
             self.request, self.request_sha256, armed=armed, system_directory=self.root,
             get_owner=lambda _: self.identity, make_bridge=self.bridge, collect_recovery=self.collect_recovery,
-            clock=clock, pause=pause,
+            clock=lambda: self.now, monotonic=monotonic, pause=pause,
         )
 
     def test_missing_wsl_boot_uses_windows_identity_and_fresh_recovery_proof(self):
@@ -239,3 +251,18 @@ class WindowsLaunchTests(unittest.TestCase):
         self.assertEqual(options["cwd"], self.root)
         self.assertEqual(options["env"]["PSModulePath"], str(self.root / "WindowsPowerShell/v1.0/Modules"))
         self.assertNotIn("untrusted", options["env"].values())
+
+    def test_backward_wall_step_cannot_expand_restart_or_collection_budget(self):
+        self.now += 60
+        self.wall_step = -60
+        self.assertEqual(self.invoke()["status"], "rolled_back")
+        self.assertEqual(self.budgets, [("restart", 4), ("collector", 3)])
+        self.assertLess(self.now, self.started_shutdown_at)
+
+    def test_valid_proof_after_monotonic_deadline_is_refused(self):
+        self.now += 60
+        self.wall_step = -60
+        self.collector_delay = 4
+        self.assertEqual(self.invoke()["stage"], "verify_recovered_baseline")
+        self.assertEqual(self.budgets, [("restart", 4), ("collector", 3)])
+        self.assertEqual(self.invoke()["stage"], "prior_reservation")

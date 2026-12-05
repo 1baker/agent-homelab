@@ -37,10 +37,23 @@ $current = @{
     ActiveStore = @{ Inbound = 'Block'; SettingsSha256 = 'a' * 64; Rules = $after.ActiveStore.Rules.Clone() }
 }
 $calls = [System.Collections.Generic.List[string]]::new()
+$driftDuringFinalSnapshot = $false
 
 function Get-WslMirroredFirewallFingerprint {
     param($PolicyStore)
-    $current[$PolicyStore]
+    $snapshot = $current[$PolicyStore].Clone()
+    if ($driftDuringFinalSnapshot -and $PolicyStore -ceq 'PersistentStore' -and $snapshot.Rules.Count -eq 0) {
+        $current.PersistentStore.Inbound = 'Allow'
+    }
+    $snapshot
+}
+
+function Get-NetFirewallHyperVVMSetting {
+    param($Name, $PolicyStore, $ErrorAction)
+    Assert-Equal $Name $matchCreator
+    Assert-Equal $PolicyStore 'PersistentStore'
+    $defaults = @{ NotConfigured = 0; Allow = 2; Block = 4 }
+    [pscustomobject]@{ DefaultInboundAction = $defaults[$current.PersistentStore.Inbound] }
 }
 
 function Get-NetFirewallHyperVRule {
@@ -109,4 +122,14 @@ $result = Restore-WslMirroredFirewallNative $before $after @($ruleName)
 Assert-Equal $result.Status 'restored'
 Assert-Equal ($calls -join ',') "remove:$ruleName,inbound:NotConfigured"
 Assert-Equal $current.ActiveStore.Rules['managed-rule'] ('b' * 64)
+$calls.Clear()
+$current.PersistentStore.Inbound = 'Block'
+$current.PersistentStore.Rules[$ruleName] = $ruleSha
+$current.ActiveStore.Rules[$ruleName] = $ruleSha
+$driftDuringFinalSnapshot = $true
+Assert-Refuses {
+    Restore-WslMirroredFirewallNative $before $after @($ruleName)
+} 'inbound default drifted immediately before restore'
+Assert-Equal ($calls -join ',') "remove:$ruleName"
+Assert-Equal $current.PersistentStore.Inbound 'Allow'
 Write-Output 'Native firewall fixture passed'

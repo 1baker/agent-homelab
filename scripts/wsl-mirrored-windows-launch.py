@@ -106,7 +106,7 @@ def run_recovery_collector(source, challenge_path, timeout):
 
 def launch(request_path, request_sha256, *, armed, system_directory, get_owner=read_owner,
            make_bridge=BRIDGE["make_windows_operations"], collect_recovery=run_recovery_collector,
-           clock=time.time, pause=time.sleep):
+           clock=time.time, monotonic=time.monotonic, pause=time.sleep):
     if not armed:
         return {"status": "not_armed", "stage": "admission"}
     request_path = Path(request_path)
@@ -195,39 +195,39 @@ def launch(request_path, request_sha256, *, armed, system_directory, get_owner=r
                 nonlocal shutdown_completed
                 if bridge.shutdown_wsl() is not True:
                     return False
-                shutdown_completed = clock()
+                shutdown_completed = monotonic()
                 return True
 
             def recovered():
                 deadline = shutdown_completed + request["recovery_proof_seconds"]
-                remaining = deadline - clock()
+                remaining = deadline - monotonic()
                 if remaining <= 0:
                     return False
                 boot_witness = CHECKLIST["load_object"](bridge.restart_wsl(remaining))
-                verified_at = clock()
+                elapsed = monotonic() - shutdown_completed
                 boot = _guest_boot({"boot": boot_witness["Boot"], "windows_boot": post_boot}, post_boot)
                 uptime = boot_witness.get("Uptime")
                 if (
                     boot is None or boot == context.guest_boot or not isinstance(uptime, str)
                     or not re.fullmatch(r"[0-9]{1,12}\.[0-9]{2}", uptime)
-                    or not float(uptime) <= verified_at - shutdown_completed <= request["recovery_proof_seconds"]
+                    or not float(uptime) <= elapsed <= request["recovery_proof_seconds"]
                 ):
                     return False
                 challenge = {
                     "nonce": str(uuid4()), "attempt": context.attempt, "windows_boot": post_boot,
                     "boot": boot, "scope_sha256": context.scope_sha256, "request_sha256": request_sha256,
-                    "issued_at": int(verified_at), "distro": distro,
+                    "issued_at": int(clock()), "distro": distro,
                 }
                 # Only the owner-qualified collector can read this per-attempt handoff.
                 challenge_path = state / context.attempt / "recovery-challenge.json"
                 with challenge_path.open("x", encoding="utf-8") as stream:
                     json.dump(challenge, stream)
-                remaining = deadline - clock()
+                remaining = deadline - monotonic()
                 if remaining <= 0:
                     return False
                 proof = collect_recovery(collector, challenge_path, remaining)
                 now = clock()
-                if now > deadline or not isinstance(proof, dict) or any(
+                if monotonic() > deadline or not isinstance(proof, dict) or any(
                     proof.get(key) != challenge[key] for key in ("nonce", "windows_boot", "request_sha256", "distro")
                 ):
                     return False
