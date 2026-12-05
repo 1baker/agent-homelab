@@ -12,7 +12,15 @@ import yaml
 
 from . import tunnel_edge
 from .model import Inventory, InventoryError, edge_mode, topology_for
-from .tailnet_binding_plan import ApprovedService, BindingPlanError, ObservedIngress, plan_tailnet_bindings
+from .tailnet_binding_plan import (
+    ApprovedService,
+    BindingPlanError,
+    ObservedIngress,
+    OccupiedPortOwner,
+    OptionAApproval,
+    plan_tailnet_bindings,
+)
+from .tailscale_policy import PolicyError, _directory, _path
 
 TRAEFIK_IMAGE = "traefik:v3.7.8"
 
@@ -24,9 +32,19 @@ class RenderError(ValueError):
 AUTHELIA_IMAGE = "authelia/authelia:4.39.20"
 
 
-def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, Any]:
-    binding_record = _tailnet_binding_record(inventory)
-    target = Path(output_dir).expanduser().resolve()
+def render_inventory(
+    inventory: Inventory, output_dir: str | Path, *, approval: OptionAApproval | None = None,
+) -> dict[str, Any]:
+    binding_record = validate_tailnet_bindings(inventory, approval)
+    if binding_record is None:
+        target = Path(output_dir).expanduser().resolve()
+    else:
+        try:
+            target = _path(output_dir)
+            if target.exists():
+                _directory(target)
+        except PolicyError as exc:
+            raise InventoryError(str(exc)) from exc
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True, mode=0o700 if binding_record is not None else 0o777)
@@ -74,7 +92,7 @@ def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, 
     return manifest
 
 
-def _tailnet_binding_record(inventory: Inventory) -> bytes | None:
+def validate_tailnet_bindings(inventory: Inventory, approval: OptionAApproval | None) -> bytes | None:
     """Render private planning evidence outside deployed node directories."""
     plan = inventory.data.get("tailnet_binding_plan")
     if plan is None:
@@ -85,6 +103,8 @@ def _tailnet_binding_record(inventory: Inventory) -> bytes | None:
     approved = tuple(ApprovedService(row["service"], tuple(row["paths"])) for row in plan["approved"])
     if any(item.service not in inventory.services for item in approved):
         raise InventoryError("approved_service_unknown")
+    if approval is None:
+        raise InventoryError("option_a_approval_required")
     observations = tuple(
         ObservedIngress(**{**row, "paths": tuple(row["paths"])}) for row in plan["observed"]
     )
@@ -94,15 +114,18 @@ def _tailnet_binding_record(inventory: Inventory) -> bytes | None:
         if "tailnet_https_port" in entry
     }
     try:
+        approval.require(plan["account"], approved)
         bindings = plan_tailnet_bindings(
             approved, observations, node=node, address=plan["address"], port_range=tuple(plan["port_range"]),
             occupied_ports=plan["occupied_ports"], reserved_ports=declared_ports,
+            occupied_port_owners=tuple(OccupiedPortOwner(**row) for row in plan.get("occupied_port_owners", ())),
         )
     except BindingPlanError as exc:
         raise InventoryError(str(exc)) from exc
     record = {
         "schema_version": 1,
         "account": plan["account"],
+        "approval_sha256": approval.sha256,
         "input_sha256": hashlib.sha256(
             json.dumps({"plan": plan, "declared_ports": sorted(declared_ports)}, sort_keys=True).encode()
         ).hexdigest(),

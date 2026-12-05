@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .model import InventoryError, load_inventory
+from .tailnet_binding_plan import BindingPlanError, OptionAApproval
 from .tailnet_policy_candidate import CandidateError, decode_binding_record, render_policy_candidate
 
 TOKEN_URL = "https://api.tailscale.com/api/v2/oauth/token"  # noqa: S105
@@ -364,11 +365,23 @@ def read_policy(settings: Settings, snapshot_dir: str | Path, *, transport: Tran
     return {"status": "SNAPSHOT_SAVED", "etag": etag, "sha256": manifest["sha256"]}
 
 
+def read_option_a_approval(path: str | Path, expected_sha256: str) -> OptionAApproval:
+    payload = _private_read(path)
+    if not SHA_RE.fullmatch(expected_sha256) or _sha(payload) != expected_sha256:
+        raise PolicyError("APPROVAL_HASH_MISMATCH")
+    try:
+        return OptionAApproval.from_record(decode_binding_record(payload), expected_sha256)
+    except (BindingPlanError, CandidateError):
+        raise PolicyError("OPTION_A_APPROVAL_INVALID") from None
+
+
 def prepare_policy_candidate(
     snapshot: str | Path,
     bindings: str | Path,
     bindings_sha256: str,
     candidate: str | Path,
+    *,
+    approval: OptionAApproval,
 ) -> dict[str, Any]:
     """Prepare private candidate bytes without loading credentials or calling the provider."""
     binding_bytes = _private_read(bindings)
@@ -376,7 +389,7 @@ def prepare_policy_candidate(
         raise PolicyError("BINDINGS_HASH_MISMATCH")
     baseline, manifest = _snapshot(snapshot)
     try:
-        body = render_policy_candidate(baseline, decode_binding_record(binding_bytes))
+        body = render_policy_candidate(baseline, decode_binding_record(binding_bytes), approval)
     except CandidateError as exc:
         raise PolicyError(str(exc).upper()) from None
     if len(body) > MAX_BODY:
@@ -388,6 +401,7 @@ def prepare_policy_candidate(
         "etag": manifest["etag"],
         "baseline_sha256": manifest["sha256"],
         "bindings_sha256": bindings_sha256,
+        "approval_sha256": approval.sha256,
         "candidate_sha256": _sha(body),
     }
 
@@ -573,6 +587,8 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
     candidate.add_argument("--bindings", required=True)
     candidate.add_argument("--bindings-sha256", required=True)
     candidate.add_argument("--candidate", required=True)
+    candidate.add_argument("--approval", required=True)
+    candidate.add_argument("--approval-sha256", required=True)
     plan = sub.add_parser("plan", help="save a private diff and vendor validation result")
     plan.add_argument("--inventory", default="homelab.yaml")
     plan.add_argument("--snapshot", required=True)
@@ -599,7 +615,10 @@ def run(args: argparse.Namespace) -> int:
         if args.tailscale_command == "enroll":
             result = enroll(args.credential_file)
         elif args.tailscale_command == "candidate":
-            result = prepare_policy_candidate(args.snapshot, args.bindings, args.bindings_sha256, args.candidate)
+            approval = read_option_a_approval(args.approval, args.approval_sha256)
+            result = prepare_policy_candidate(
+                args.snapshot, args.bindings, args.bindings_sha256, args.candidate, approval=approval,
+            )
         else:
             settings = Settings.from_inventory(args.inventory)
             if args.tailscale_command == "read":

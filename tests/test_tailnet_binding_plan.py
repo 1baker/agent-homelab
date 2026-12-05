@@ -1,6 +1,8 @@
 import hashlib
+import io
 import json
 import stat
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from ipaddress import IPv4Network
 from pathlib import Path
@@ -10,12 +12,15 @@ from unittest.mock import patch
 
 import yaml
 
+from agent_homelab.cli import main
 from agent_homelab.model import InventoryError, load_inventory
 from agent_homelab.render import render_inventory
 from agent_homelab.tailnet_binding_plan import (
     ApprovedService,
     BindingPlanError,
     ObservedIngress,
+    OccupiedPortOwner,
+    OptionAApproval,
     plan_tailnet_bindings,
 )
 
@@ -39,6 +44,7 @@ class TailnetBindingPlanTests(TestCase):
             "address": "192.0.2.10",
             "port_range": (10443, 10446),
             "occupied_ports": (10443, 10444),
+            "occupied_port_owners": (OccupiedPortOwner(10444, "browser", 4100),),
             **kwargs,
         }
         return plan_tailnet_bindings(
@@ -81,7 +87,7 @@ class TailnetBindingPlanTests(TestCase):
     def test_refuses_unreported_or_colliding_incumbent(self):
         model, browser = self.observations
         with self.assertRaisesRegex(BindingPlanError, "incumbent_port_unqualified"):
-            self.plan(occupied_ports=(10443,), reserved_ports=(10444,))
+            self.plan(occupied_ports=(10443,), reserved_ports=(10444,), occupied_port_owners=())
         with self.assertRaisesRegex(BindingPlanError, "incumbent_port_conflict"):
             self.plan(observations=(replace(model, tailnet_port=10444), browser))
 
@@ -94,6 +100,15 @@ class TailnetBindingPlanTests(TestCase):
         browser, model = self.plan(reserved_ports=(10445,))
         self.assertEqual((browser.port, model.port), (10444, 10446))
 
+    def test_refuses_incumbent_on_reserved_port_without_owner_join(self):
+        with self.assertRaisesRegex(BindingPlanError, "incumbent_port_reserved"):
+            self.plan(reserved_ports=(10444,))
+
+    def test_refuses_unknown_or_wrong_incumbent_port_owner(self):
+        for owners in ((), (OccupiedPortOwner(10444, "other", 4100),)):
+            with self.subTest(owners=owners), self.assertRaisesRegex(BindingPlanError, "incumbent_owner_unqualified"):
+                self.plan(occupied_port_owners=owners)
+
     def test_refuses_outside_ipv4_tailnet_and_exhausted_ports(self):
         with self.assertRaisesRegex(BindingPlanError, "tailnet_address_invalid"):
             self.plan(address="198.51.100.10")
@@ -105,6 +120,19 @@ class TailnetInventoryRenderTests(TestCase):
     def setUp(self):
         scope = patch("agent_homelab.tailnet_binding_plan._TAILNET_IPV4", IPv4Network("192.0.2.0/24"))
         self.enterContext(scope)
+        candidate_scope = patch("agent_homelab.tailnet_policy_candidate._TAILNET_IPV4", IPv4Network("192.0.2.0/24"))
+        self.enterContext(candidate_scope)
+        self.approval_record = {
+            "scope": "option-a", "account": "operator@example.invalid",
+            "services": [
+                {"service": "browser", "paths": ["/", "/guacamole"]},
+                {"service": "model", "paths": ["/api"]},
+                {"service": "capture", "paths": ["/"]},
+            ],
+        }
+        self.approval_bytes = json.dumps(self.approval_record).encode()
+        digest = hashlib.sha256(self.approval_bytes).hexdigest()
+        self.approval = OptionAApproval.from_record(self.approval_record, digest)
         self.example = yaml.safe_load((Path(__file__).parent / "fixtures" / "tunnel.yaml").read_text())
         self.example["tailnet_binding_plan"] = {
             "node": "edge",
@@ -124,13 +152,96 @@ class TailnetInventoryRenderTests(TestCase):
             ],
         }
 
+    def test_refuses_local_only_service_without_independent_approval(self):
+        config = self.example["tailnet_binding_plan"]
+        config["approved"] = [{"service": "local-only", "paths": ["/"]}]
+        config["observed"][0].update(service="local-only", paths=["/"])
+        upstream = dict(self.example["services"]["browser"]["upstream"])
+        del upstream["bridge"]
+        self.example["services"]["local-only"] = {"upstream": upstream}
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            inventory = root / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            with self.assertRaisesRegex(InventoryError, "option_a_approval_required"):
+                render_inventory(load_inventory(inventory), root / "rendered")
+            with self.assertRaisesRegex(InventoryError, "option_a_service_not_approved"):
+                render_inventory(load_inventory(inventory), root / "rendered", approval=self.approval)
+
+    def test_cli_validate_refuses_unsafe_routes_with_independent_approval(self):
+        self.example["tailnet_binding_plan"]["observed"][0]["paths"].append("/extra")
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            inventory = root / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            approval = root / "approval.json"
+            approval.write_bytes(self.approval_bytes)
+            approval.chmod(0o600)
+            with redirect_stderr(io.StringIO()) as errors:
+                result = main(["validate", "--inventory", str(inventory), "--tailnet-approval", str(approval),
+                               "--tailnet-approval-sha256", self.approval.sha256])
+            self.assertEqual(result, 2)
+            self.assertIn("ingress_scope_mismatch", errors.getvalue())
+
+    def test_render_refuses_output_inside_git_before_touching_it(self):
+        with TemporaryDirectory(dir=Path.cwd()) as scratch:
+            root = Path(scratch)
+            inventory = root / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            output = root / "rendered"
+            output.mkdir(mode=0o700)
+            prior = output / "prior"
+            prior.write_text("keep")
+            with self.assertRaisesRegex(InventoryError, "PRIVATE_PATH_INSIDE_GIT"):
+                render_inventory(load_inventory(inventory), output, approval=self.approval)
+            self.assertEqual(prior.read_text(), "keep")
+
+    def test_documented_cli_flow_shares_private_paths_and_approval(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            inventory = root / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            approval = root / "approval.json"
+            approval.write_bytes(self.approval_bytes)
+            approval.chmod(0o600)
+            render_args = ["--inventory", str(inventory), "--tailnet-approval", str(approval),
+                           "--tailnet-approval-sha256", self.approval.sha256]
+            output = root / "rendered"
+            snapshot = root / "snapshot"
+            snapshot.mkdir(mode=0o700)
+            policy = snapshot / "policy.hujson"
+            policy.write_bytes(b'{"grants":[]}')
+            policy.chmod(0o600)
+            metadata = snapshot / "manifest.json"
+            metadata.write_text(json.dumps({
+                "version": 1, "authority": "console", "etag": '"fixture"',
+                "sha256": hashlib.sha256(policy.read_bytes()).hexdigest(),
+            }))
+            metadata.chmod(0o600)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["validate", *render_args]), 0)
+            with redirect_stdout(io.StringIO()) as result:
+                self.assertEqual(main(["render", *render_args, "--output", str(output)]), 0)
+            digest = json.loads(result.getvalue())["tailnet_bindings_sha256"]
+            candidate = root / "candidate.hujson"
+            with redirect_stdout(io.StringIO()), patch(
+                "agent_homelab.tailscale_policy.PolicyClient", side_effect=AssertionError("provider access"),
+            ):
+                self.assertEqual(main([
+                    "tailscale-policy", "candidate", "--snapshot", str(snapshot),
+                    "--bindings", str(output / "tailnet-bindings.json"), "--bindings-sha256", digest,
+                    "--approval", str(approval), "--approval-sha256", self.approval.sha256,
+                    "--candidate", str(candidate),
+                ]), 0)
+            self.assertIn(b'"tcp:10444"', candidate.read_bytes())
+
     def test_render_seals_bindings_outside_deployable_node_tree(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
             inventory = root / "inventory.yaml"
             inventory.write_text(yaml.safe_dump(self.example))
             output = root / "rendered"
-            manifest = render_inventory(load_inventory(inventory), output)
+            manifest = render_inventory(load_inventory(inventory), output, approval=self.approval)
             artifact = output / "tailnet-bindings.json"
             content = artifact.read_bytes()
             record = json.loads(content)
@@ -155,7 +266,7 @@ class TailnetInventoryRenderTests(TestCase):
             prior = output / "prior"
             prior.write_text("keep")
             with self.assertRaisesRegex(InventoryError, "ingress_scope_mismatch"):
-                render_inventory(load_inventory(inventory), output)
+                render_inventory(load_inventory(inventory), output, approval=self.approval)
             self.assertEqual(prior.read_text(), "keep")
 
     def test_rejects_wildcard_account_and_unknown_service(self):

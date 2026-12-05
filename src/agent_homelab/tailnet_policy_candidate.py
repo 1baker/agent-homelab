@@ -6,7 +6,7 @@ import json
 import re
 from ipaddress import IPv4Address, ip_network
 
-from .tailnet_binding_plan import _TAILNET_IPV4
+from .tailnet_binding_plan import _TAILNET_IPV4, ApprovedService, BindingPlanError, OptionAApproval
 
 _STRING = r'"(?:[^"\\\x00-\x1f]|\\.)*"'
 _COMMENTS = re.compile(rf"{_STRING}|//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)")
@@ -169,9 +169,19 @@ def decode_binding_record(payload: bytes) -> dict:
     return record
 
 
-def render_policy_candidate(baseline: bytes, bindings: dict) -> bytes:
+def render_policy_candidate(baseline: bytes, bindings: dict, approval: OptionAApproval) -> bytes:
     """Insert one exact grant and fail closed on existing potentially wider access."""
     address, ports, desired = _desired_grant(bindings)
+    if bindings.get("approval_sha256") != approval.sha256:
+        raise CandidateError("option_a_binding_approval_mismatch")
+    try:
+        if any(not isinstance(row.get("paths"), list) for row in bindings["bindings"]):
+            raise BindingPlanError("option_a_paths_invalid")
+        approval.require(bindings["account"], (
+            ApprovedService(row["service"], tuple(row["paths"])) for row in bindings["bindings"]
+        ))
+    except (KeyError, TypeError, BindingPlanError) as exc:
+        raise CandidateError("option_a_binding_scope_unqualified") from exc
     source, uncommented, normalized, decoder, policy = _read_policy(baseline)
     grants, acls = policy.get("grants", []), policy.get("acls", [])
     if any(not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows) for rows in (grants, acls)):

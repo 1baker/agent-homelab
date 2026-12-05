@@ -17,7 +17,7 @@ from .bootstrap import bootstrap_node, create_recovery_bundle
 from .deploy import apply_plan, build_plan, format_plan
 from .migrations import migrate_payload
 from .model import InventoryError, load_inventory, topology_for, validate_inventory
-from .render import render_inventory
+from .render import render_inventory, validate_tailnet_bindings
 from .service_recipes import get_operating_model, get_recipe, load_recipes
 from .verify import results_json, verify_inventory
 
@@ -34,9 +34,11 @@ def parser() -> argparse.ArgumentParser:
 
     validate = sub.add_parser("validate", help="validate schema and safety invariants")
     _inventory_arg(validate)
+    _tailnet_approval_args(validate)
 
     render = sub.add_parser("render", help="render deterministic node configuration")
     _inventory_arg(render)
+    _tailnet_approval_args(render)
     render.add_argument("--output", default="rendered")
 
     plan = sub.add_parser("plan", help="compare rendered and installed node state")
@@ -111,6 +113,19 @@ def _inventory_arg(command: argparse.ArgumentParser, *, required: bool = True) -
     command.add_argument("--inventory", default="homelab.yaml" if required else None)
 
 
+def _tailnet_approval_args(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--tailnet-approval")
+    command.add_argument("--tailnet-approval-sha256")
+
+
+def _tailnet_approval(args):
+    if not args.tailnet_approval and not args.tailnet_approval_sha256:
+        return None
+    if not args.tailnet_approval or not args.tailnet_approval_sha256:
+        raise InventoryError("option_a_approval_required")
+    return tailscale_policy.read_option_a_approval(args.tailnet_approval, args.tailnet_approval_sha256)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.command == "tailscale-policy":
@@ -120,11 +135,13 @@ def main(argv: list[str] | None = None) -> int:
             return _init(args)
         if args.command == "validate":
             inventory = load_inventory(args.inventory)
+            validate_tailnet_bindings(inventory, _tailnet_approval(args))
             print(json.dumps(_inventory_summary(inventory.data), indent=2, sort_keys=True))
             return 0
         if args.command == "render":
             inventory = load_inventory(args.inventory)
-            print(json.dumps(render_inventory(inventory, args.output), indent=2, sort_keys=True))
+            print(json.dumps(render_inventory(inventory, args.output, approval=_tailnet_approval(args)),
+                             indent=2, sort_keys=True))
             return 0
         if args.command == "plan":
             inventory = load_inventory(args.inventory)

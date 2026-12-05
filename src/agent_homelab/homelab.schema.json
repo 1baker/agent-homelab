@@ -62,6 +62,17 @@
           "items": {"$ref": "#/$defs/tailnetBindingPort"}
         },
         "occupied_ports": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/tailnetBindingPort"}},
+        "occupied_port_owners": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["port", "service", "origin_port"],
+            "properties": {
+              "port": {"$ref": "#/$defs/tailnetBindingPort"},
+              "service": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+              "origin_port": {"$ref": "#/$defs/tailnetBindingPort"}
+            }
+          }
+        },
         "approved": {
           "type": "array", "minItems": 1,
           "items": {

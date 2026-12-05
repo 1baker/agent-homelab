@@ -109,22 +109,38 @@ An inventory with a `tailnet_binding_plan` can render a private
 node and tailnet address, an exact approved account and service paths, and the
 complete occupied ports and ingress observations. The planner preserves a
 qualified incumbent and selects a remaining port from the approved range.
-The artifact is outside the deployable node files. The manifest records its
-SHA-256, and the render does not activate any binding.
+Incumbent retention requires occupied-port owner evidence matching the
+ingress's service and origin port. A declared reservation without a
+qualified owner association holds the incumbent. The artifact is outside the
+deployable node files. The manifest records its SHA-256, and the render does
+not activate any binding.
 
 This is an optional addition to inventory schema version 1. Existing
 inventories require no migration and render the same files without this block.
 
+Validate and render with a separate private Option A approval record.
+It contains `scope` with value `option-a`, the independently approved
+`account`, and the three distinct approved `services` with their exact
+`service` identifiers and `paths`. The owner supplies its verified digest
+via `--tailnet-approval-sha256` and the file via `--tailnet-approval` to
+both `validate` and `render`. Use an absolute private output directory
+outside Git for this render. The approval record must come from the recorded
+decision, independently of the inventory and rendered binding artifact.
+
 Keep the rendered artifact and the saved policy snapshot in private
-directories outside Git. Use the manifest digest to prepare candidate bytes
-locally before asking the provider to plan.
+directories outside Git. Use its manifest digest and the same approval record
+to prepare candidate bytes locally before asking the provider to plan.
 
 ```sh
-agent-homelab tailscale-policy candidate --snapshot /private/policy-snapshot --bindings /private/rendered/tailnet-bindings.json --bindings-sha256 BINDINGS_SHA256 --candidate /private/candidate.hujson
+agent-homelab tailscale-policy candidate --snapshot /private/policy-snapshot \
+  --bindings /private/rendered/tailnet-bindings.json --bindings-sha256 BINDINGS_SHA256 \
+  --approval /private/option-a.json --approval-sha256 APPROVAL_SHA256 \
+  --candidate /private/candidate.hujson
 ```
 
 In plain English: this command verifies the binding and saved policy digests,
-preserves unrelated policy text, and writes one private candidate. It needs no
+checks each service and path against the independent approval, preserves
+unrelated policy text, and writes one private candidate. It needs no
 credentials or network connection. If an existing ACL or grant may already
 cover the destination or its access cannot be resolved, it refuses the
 candidate. Pass the written candidate to `tailscale-policy plan` for the
