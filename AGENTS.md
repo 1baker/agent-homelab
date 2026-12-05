@@ -2,11 +2,24 @@
 
 ## Repo Context
 
-- Describe the product area, architecture boundaries, and canonical planning surfaces here.
+- Generate routing and login-protection configuration from service inventory. See [README.md](README.md) for the source and deployment boundaries.
 
 ## Repo-Specific Guidance
 
-- Add the exact build, test, deploy, and service-boundary rules this repo expects.
+- Use the checks in [CONTRIBUTING.md](CONTRIBUTING.md) and the relevant local policies for the changed surface.
+
+## Start and resume work
+
+Start with [STATUS.md](STATUS.md) and [the repository issues](https://github.com/1baker/agent-homelab/issues). Open the owning issue for scope, current claim and acceptance checks.
+
+If your contributor environment has a shared workflow, record its exact
+task-start commit and follow its pinned rules. Use the local policies below
+for this repository.
+
+Before cutover, use the latest owner checkpoint on the existing issue.
+After cutover, follow **Current checkpoint** in the issue body. Verify the
+branch, exact head and worktree state before resuming. Update
+[STATUS.md](STATUS.md) at merge and close accepted work after readback.
 
 ## Policy Loading Contract
 
