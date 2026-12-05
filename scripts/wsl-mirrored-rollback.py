@@ -33,6 +33,28 @@ def _record(reservation: Path, result: dict[str, str]) -> dict[str, str]:
     return result
 
 
+def _prior_outcome(reservation: Path) -> dict[str, str]:
+    try:
+        with (reservation / "result.json").open("r", encoding="utf-8") as file:
+            receipt = json.loads(file.read(1024))
+    except (OSError, ValueError, RecursionError):
+        receipt = None
+    if receipt in (
+        {"status": "retained", "stage": "post_switch_checks"},
+        {"status": "rolled_back", "stage": "verify_recovered_baseline"},
+    ):
+        return receipt
+    return {"status": "manual_recovery_required", "stage": "prior_reservation"}
+
+
+def prior_recovery_outcome(state_root: Path, attempt: str) -> dict[str, str] | None:
+    """Report an existing reservation without dispatching any recovery work."""
+    if not ATTEMPT_ID.fullmatch(attempt):
+        raise ValueError("invalid recovery attempt")
+    reservation = state_root / attempt
+    return _prior_outcome(reservation) if reservation.exists() else None
+
+
 def supervise_rollback(
     state_root: Path,
     attempt: str,
@@ -52,17 +74,15 @@ def supervise_rollback(
         return {"status": "not_armed", "stage": "admission"}
 
     reservation = state_root / attempt
-    if post_switch_verdict == "retain_mirrored":
-        if reservation.exists():
-            return {"status": "manual_recovery_required", "stage": "prior_reservation"}
-        return {"status": "retained", "stage": "post_switch_checks"}
-
     try:
         reservation.mkdir(mode=0o700)
     except FileExistsError:
-        return {"status": "manual_recovery_required", "stage": "prior_reservation"}
+        return _prior_outcome(reservation)
     except OSError:
         return {"status": "manual_recovery_required", "stage": "reservation_unavailable"}
+
+    if post_switch_verdict == "retain_mirrored":
+        return _record(reservation, {"status": "retained", "stage": "post_switch_checks"})
 
     steps = (
         ("restore_wsl_config", operations.restore_wsl_config),

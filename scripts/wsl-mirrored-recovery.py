@@ -75,6 +75,10 @@ def recover(context, evidence, make_operations, *, armed_post_switch):
     except (ValueError, OSError, RecursionError, configparser.Error):
         return {"status": "manual_recovery_required", "stage": "packet_refused"}
 
+    prior = ROLLBACK["prior_recovery_outcome"](context.state_root, context.attempt)
+    if prior is not None:
+        return prior
+
     verdict = _post_switch_verdict(context, evidence, artifacts["exposure_matrix"])
     if verdict is None and context.now < context.deadline:
         return {"status": "awaiting_evidence", "stage": "post_switch_checks"}

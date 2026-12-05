@@ -268,3 +268,9 @@ exit status as uncertain. The once-only supervisor retains custody after
 uncertainty and does not repeat the callback. Post-recovery validation is
 a separate owner-bound callback. Fixtures exercise both sides with the
 actual Windows mutation callbacks stubbed.
+
+The supervisor reserves both terminal outcomes in the same attempt
+directory. A durable retain receipt preserves the verified cutover when
+later evidence is missing. A durable rolled-back receipt prevents another
+rollback or a late retain. An incomplete or uncertain reservation blocks
+automatic redispatch and requires owner recovery.

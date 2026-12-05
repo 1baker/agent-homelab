@@ -81,6 +81,11 @@ class RecoveryCompositionTests(unittest.TestCase):
             self.context, self.evidence(), lambda _: self.fail("unexpected operations factory"), armed_post_switch=True,
         )
         self.assertEqual(result["status"], "retained")
+        for context in (self.context, replace(self.context, now=121)):
+            replay = MODULE["recover"](
+                context, None, lambda _: self.fail("replay built an operations factory"), armed_post_switch=True,
+            )
+            self.assertEqual(replay, result)
         self.assertEqual(self.calls, [])
 
     def test_no_wsl_boot_waits_then_restores_once(self):
@@ -88,7 +93,7 @@ class RecoveryCompositionTests(unittest.TestCase):
         expired = replace(early, now=121)
         self.assertEqual(self.recover(None, context=early)["status"], "awaiting_evidence")
         self.assertEqual(self.recover(None, context=expired)["status"], "rolled_back")
-        self.assertEqual(self.recover(None, context=expired)["stage"], "prior_reservation")
+        self.assertEqual(self.recover(None, context=expired)["status"], "rolled_back")
         self.assertEqual(self.calls, ["config", "firewall", "settings", "shutdown", "baseline"])
 
     def test_bound_failed_phone_check_rolls_back_immediately(self):

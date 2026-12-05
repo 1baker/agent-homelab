@@ -45,13 +45,18 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(self.supervise(None, armed=False)["status"], "not_armed")
         self.assertEqual(self.supervise(None, attempt="../outside")["status"], "not_armed")
         self.assertEqual(self.calls, [])
-        self.assertEqual(list(self.root.iterdir()), [])
+        receipt = self.root / "fixture-attempt/result.json"
+        self.assertEqual(json.loads(receipt.read_text()), {"status": "retained", "stage": "post_switch_checks"})
+        self.assertEqual(self.supervise("rollback_required")["status"], "retained")
+        self.assertEqual(self.calls, [])
 
     def test_missing_post_switch_evidence_restores_before_shutdown(self):
         report = self.supervise(None)
         self.assertEqual(report, {"status": "rolled_back", "stage": "verify_recovered_baseline"})
         self.assertEqual(self.calls, STAGES)
         self.assertEqual(json.loads((self.root / "fixture-attempt/result.json").read_text()), report)
+        self.assertEqual(self.supervise("retain_mirrored"), report)
+        self.assertEqual(self.calls, STAGES)
 
     def test_unverified_restored_firewall_blocks_shutdown(self):
         report = self.supervise("rollback_required", operations=self.actions("restore_firewall"))
