@@ -208,3 +208,11 @@ property order and address and port lists. Enforcement counters and
 store provenance are excluded from the rule fingerprint. Inbound-default
 enumeration and fingerprints are inputs to owner verification. Preserve
 the effective-store readback as a separate gate before any shutdown.
+
+The Windows rollback binding uses the exact local WSL rule object when
+removing an approved rule, and targets the WSL creator identity when
+restoring the local default. It checks the reviewed effective policy
+before dispatch and reads it back after restoring persistent settings.
+Failure in either store stops the rollback sequence before WSL shutdown.
+It is exercised with stubbed NetSecurity cmdlets. The owner must bind and
+qualify the actual Windows launch, scope and preserved snapshots.
