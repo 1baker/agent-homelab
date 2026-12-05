@@ -119,3 +119,19 @@ mirrored-mode evidence can return `retain_mirrored`. Invalid, incomplete,
 failed or stale post-switch evidence returns `rollback_required`. A
 verdict is a data handoff to the independent Windows supervisor. It does
 not execute commands, change settings or restart WSL.
+
+### Windows-host rollback supervisor
+
+The offline supervisor accepts the checklist verdict for the explicitly
+armed post-switch attempt. It reserves that attempt in the owner's private
+Windows state directory before dispatching any recovery work. Then it
+restores the WSL configuration and firewall, verifies both, requests WSL
+shutdown once and verifies the recovered baseline. Failure to verify restored
+settings stops before shutdown. A crash or ambiguous operation leaves the
+reservation in place for manual recovery.
+
+The current implementation rehearses this sequence with stub operations.
+A later owner launcher must bind the exact attempt and backup digests,
+qualify the private Windows directory and provide bounded operations with
+positive readback. Keep this supervisor outside WSL so it survives the
+guest shutdown. The live Windows bindings require exact-head review.
