@@ -153,3 +153,12 @@ The evaluator allows only each identity's corresponding target class.
 Unknown, missing or unexpected observations require rollback even if
 the aggregate service checks claim success. Keep actual endpoints in the
 private owner matrix.
+
+### Passive Windows baseline acquisition
+
+The Windows PowerShell collector captures TCP listeners, UDP endpoints,
+process names, configured portproxy rows and the WSL Hyper-V active policy.
+A failed query is `unknown`. A successful empty query is `observed`
+with an empty list. An observed firewall setting still requires policy
+interpretation and independent exposure evidence. Keep the raw stdout in
+private custody. Avoid committing listener addresses, rules or identities.
