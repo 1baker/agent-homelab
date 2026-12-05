@@ -8,6 +8,7 @@
   "patternProperties": {"^x-": {"description": "Extension blocks for YAML anchors; ignored by rendering."}},
   "properties": {
     "schema_version": {"const": 1},
+    "tailnet_binding_plan": {"$ref": "#/$defs/tailnetBindingPlan"},
     "tailscale": {
       "type": "object",
       "additionalProperties": false,
@@ -48,6 +49,62 @@
     }
   },
   "$defs": {
+    "tailnetBindingPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "address", "account", "port_range", "occupied_ports", "approved", "observed"],
+      "properties": {
+        "node": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+        "address": {"type": "string", "format": "ipv4"},
+        "account": {"type": "string", "pattern": "^[A-Za-z0-9_.+%-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$"},
+        "port_range": {
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"$ref": "#/$defs/tailnetBindingPort"}
+        },
+        "occupied_ports": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/tailnetBindingPort"}},
+        "occupied_port_owners": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["port", "service", "origin_port"],
+            "properties": {
+              "port": {"$ref": "#/$defs/tailnetBindingPort"},
+              "service": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+              "origin_port": {"$ref": "#/$defs/tailnetBindingPort"}
+            }
+          }
+        },
+        "approved": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["service", "paths"],
+            "properties": {
+              "service": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+              "paths": {"$ref": "#/$defs/tailnetBindingPaths"}
+            }
+          }
+        },
+        "observed": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["service", "node", "origin_host", "origin_port", "paths"],
+            "properties": {
+              "service": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+              "node": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+              "origin_host": {"type": "string", "minLength": 1},
+              "origin_port": {"$ref": "#/$defs/tailnetBindingPort"},
+              "paths": {"$ref": "#/$defs/tailnetBindingPaths"},
+              "tailnet_port": {"$ref": "#/$defs/tailnetBindingPort"}
+            }
+          }
+        }
+      }
+    },
+    "tailnetBindingPort": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "tailnetBindingPaths": {
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1}
+    },
     "tailscaleCredentialRef": {
       "oneOf": [
         {
@@ -135,7 +192,8 @@
             "required": ["port"],
             "properties": {
               "port": {"type": "integer", "minimum": 1, "maximum": 65535},
-              "tailnet_https_port": {"type": "integer", "minimum": 1, "maximum": 65535}
+              "tailnet_https_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+              "health_probe": {"type": "boolean", "default": true}
             }
           }
         },
