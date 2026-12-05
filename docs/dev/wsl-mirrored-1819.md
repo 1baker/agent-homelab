@@ -184,3 +184,19 @@ Unexpected file identity or content stops recovery for operator review.
 
 The fixture uses disposable Windows files only. Firewall restoration,
 rollback admission and any WSL shutdown are separate owner-bound steps.
+
+### Firewall rollback boundary
+
+The owner must supply reviewed baseline and candidate snapshots of the
+local WSL Hyper-V policy. Existing rules must match by name and complete,
+canonical rule fingerprint. Candidate rules may only add the approved
+cutover-owned names and change the inbound default. Abort before dispatch
+if the current normalized state differs from the reviewed candidate.
+Remove only the reviewed added rules and restore the previous default.
+Require exact normalized readback before allowing restart.
+
+The fixture uses stubbed policy reads and writes. The live supervisor
+still needs qualified local-store bindings, a reviewed fingerprint
+implementation covering all actionable rule fields, and an effective
+policy readback that includes host and managed policy precedence. This
+binding inherits the supervisor's once-only rollback reservation.
