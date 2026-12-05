@@ -101,3 +101,21 @@ forwards and confirm unexpected remote listen requests are refused.
 The listener acquisition code, executable checklist, rollback rehearsal and
 live readback are separate reviewable slices. This Source plan records no
 live execution or environmental acceptance.
+
+### Offline evidence verdict
+
+The checklist evaluator reads one JSON object from stdin and emits one JSON
+verdict on stdout. Its supervisor supplies the expected phase, exact boot
+and attempt identifiers, approved scope SHA-256 and collection time bounds.
+The evidence includes those same bindings, the observed network mode, its
+Unix observation time, and the phase's required check names with normalized
+outcomes. The collector owns the meaning and provenance of every check.
+In particular, the registered-tool check documents expected registration
+state and the positive checks for tools that are present.
+
+A complete NAT baseline can return `baseline_ready`. Invalid or incomplete
+baseline evidence returns `baseline_blocked`. After the switch, complete
+mirrored-mode evidence can return `retain_mirrored`. Invalid, incomplete,
+failed or stale post-switch evidence returns `rollback_required`. A
+verdict is a data handoff to the independent Windows supervisor. It does
+not execute commands, change settings or restart WSL.
