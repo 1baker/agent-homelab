@@ -131,6 +131,7 @@ Copy a skill directory into the skill location used by your agent, or let the ag
 - [Authelia](docs/guides/authentication.md)
 - [OAuth relay](docs/guides/oauth-relay.md)
 - [Disaster recovery](docs/guides/disaster-recovery.md)
+- [Interfaces with agent operations](docs/guides/ops-interfaces.md)
 - [Supported versions](docs/supported-versions.md)
 - [Security scanning policy](docs/security-scanning.md)
 
