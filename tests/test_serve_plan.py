@@ -10,7 +10,14 @@ import yaml
 from agent_homelab.cli import main
 from agent_homelab.model import load_inventory
 from agent_homelab.serve_grant import CandidateError
-from agent_homelab.serve_plan import ServeState, apply_serve, inspect_serve, prepare_serve, rollback_serve
+from agent_homelab.serve_plan import (
+    ServeState,
+    ServeWriteProof,
+    apply_serve,
+    inspect_serve,
+    prepare_serve,
+    rollback_serve,
+)
 from agent_homelab.tailscale_policy import PolicyError, _json, _private_write, _sha
 
 HOST = "node.example.net"
@@ -32,7 +39,7 @@ def example(monkeypatch):
         name: {
             "upstream": {
                 "node": "edge", "scheme": "http", "host": "127.0.0.1", "port": 9400 + index,
-                "port_source": "synthetic application", "bridge": {"port": 9500 + index},
+                "port_source": "synthetic application", "bridge": {"port": 9500 + index, "terminal_service": name},
             },
             "public": {"enabled": True, "hostname": f"{name}.example.net", "aliases": [HOST],
                        "edge_node": "edge", "entrypoint": name},
@@ -40,7 +47,7 @@ def example(monkeypatch):
         for index, name in enumerate(SERVICES)
     }
     viewer = deepcopy(data["services"]["browser"]["upstream"])
-    viewer.update(port=9410, bridge={"port": 9510})
+    viewer.update(port=9410, bridge={"port": 9510, "terminal_service": "browser"})
     data["services"]["browser"]["path_routes"] = [
         {"name": "viewer", "path_prefix": "/viewer", "upstream": viewer}
     ]
@@ -63,7 +70,7 @@ def approval(inv):
 
 
 def baseline():
-    return ServeState({}, "a" * 64, HOST, (ADDRESS,))
+    return ServeState({}, _sha(_json({})), HOST, (ADDRESS,), "fixture-generation-0")
 
 
 def test_offline_cli_compiles_exact_serve_and_policy_candidate(example, tmp_path, monkeypatch):
@@ -79,7 +86,8 @@ def test_offline_cli_compiles_exact_serve_and_policy_candidate(example, tmp_path
     }
     files = {
         "approval": approved,
-        "state": {"configuration": {}, "etag": baseline().etag, "hostname": HOST, "addresses": [ADDRESS]},
+        "state": {"configuration": {}, "etag": baseline().etag, "hostname": HOST, "addresses": [ADDRESS],
+                  "generation": baseline().generation},
     }
     for name, payload in files.items():
         _private_write(tmp_path / f"{name}.json", _json(payload))
@@ -105,6 +113,7 @@ def test_offline_cli_compiles_exact_serve_and_policy_candidate(example, tmp_path
     assert '// unrelated access' in text
     assert '"dst":["192.0.2.22/32"],"ip":["tcp:10443","tcp:10444","tcp:10445"]' in text
     assert json.loads((output / "rollback.json").read_bytes()) == {}
+    assert json.loads((output / "plan.json").read_bytes())["baseline_serve_generation"] == baseline().generation
 
 
 def test_funnel_and_extra_serve_hold(example, tmp_path):
@@ -114,20 +123,23 @@ def test_funnel_and_extra_serve_hold(example, tmp_path):
         ({"Web": {f"{HOST}:443": {"Handlers": {"/": {"Text": "extra"}}}}}, "SERVE_EXISTING_CONFIGURATION_HELD"),
     ):
         with pytest.raises(PolicyError, match=error):
-            prepare_serve(inv, approval(inv), replace(baseline(), configuration=configuration), POLICY, '"fixture"')
+            prepare_serve(
+                inv, approval(inv), replace(baseline(), configuration=configuration), POLICY, '"fixture"',
+                state_dir=tmp_path,
+            )
 
 
 def test_refuses_shared_service_and_unapproved_backend(example, tmp_path):
     approved = approval(inventory(tmp_path, example))
     example["services"]["browser"]["upstream"]["port"] = 9490
     with pytest.raises(PolicyError, match="SERVE_APPROVAL_SCOPE_MISMATCH"):
-        prepare_serve(inventory(tmp_path, example), approved, baseline(), POLICY, '"fixture"')
+        prepare_serve(inventory(tmp_path, example), approved, baseline(), POLICY, '"fixture"', state_dir=tmp_path)
     upstream = example["services"]["browser"]["upstream"]
     upstream.update(host="192.0.2.31")
     del upstream["bridge"]
     with pytest.raises(PolicyError, match="SERVE_BACKEND_UNQUALIFIED"):
         inspect_serve(inventory(tmp_path, example))
-    upstream.update(host="127.0.0.1", bridge={"port": 9500})
+    upstream.update(host="127.0.0.1", bridge={"port": 9500, "terminal_service": "browser"})
     extra = deepcopy(example["services"]["model"])
     extra["public"].update(hostname="other.example.net", aliases=[])
     example["services"]["extra"] = extra
@@ -139,60 +151,143 @@ def test_holds_policy_that_can_already_allow_the_target_port(example, tmp_path):
     inv = inventory(tmp_path, example)
     broad = b'{"grants":[{"src":["*"],"dst":["*"],"ip":["tcp:10443"]}]}'
     with pytest.raises(CandidateError, match="existing_access_unresolved"):
-        prepare_serve(inv, approval(inv), baseline(), broad, '"fixture"')
+        prepare_serve(inv, approval(inv), baseline(), broad, '"fixture"', state_dir=tmp_path)
+
+
+def test_renderer_safety_gate_blocks_offline_command(example, tmp_path, monkeypatch, capsys):
+    from agent_homelab import tunnel_edge
+
+    original = tunnel_edge.dynamic_config
+
+    def unsafe(*args):
+        document = original(*args)
+        document["http"]["routers"]["browser-public"]["middlewares"] = ["authelia-forward-auth"]
+        return document
+
+    monkeypatch.setattr(tunnel_edge, "dynamic_config", unsafe)
+    inv = inventory(tmp_path, example)
+    output = tmp_path / "evidence.json"
+    assert main(["tailscale-policy", "inspect-serve", "--inventory", str(inv.path), "--output", str(output)]) == 2
+    assert "SERVE_RENDER_UNSAFE" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_refuses_opaque_terminal_and_ambiguous_path_precedence(example, tmp_path):
+    browser = example["services"]["browser"]
+    bridge = browser["upstream"]["bridge"]
+    bridge["requires_unit"] = "synthetic-relay.service"
+    with pytest.raises(PolicyError, match="SERVE_TERMINAL_UNQUALIFIED"):
+        inspect_serve(inventory(tmp_path, example))
+    del bridge["requires_unit"]
+    del bridge["terminal_service"]
+    with pytest.raises(PolicyError, match="SERVE_TERMINAL_UNQUALIFIED"):
+        inspect_serve(inventory(tmp_path, example))
+    bridge["terminal_service"] = "browser"
+    shadow = deepcopy(browser["path_routes"][0])
+    shadow.update(name="shadow", path_prefix="/view")
+    browser["path_routes"].append(shadow)
+    with pytest.raises(PolicyError, match="SERVE_AMBIGUOUS_ROUTE_PRECEDENCE"):
+        inspect_serve(inventory(tmp_path, example))
 
 
 class FakeTransport:
-    def __init__(self, state=None):
+    def __init__(self, state=None, *, failure=None):
         self.state = state or baseline()
         self.writes = []
-        self.lose_reply = False
+        self.failure = failure
+        self.generation_count = 0
 
     def read(self):
         return self.state
 
-    def replace(self, configuration, *, if_match):
+    def replace(self, configuration, *, if_match, if_generation, operation_id):
         assert if_match == self.state.etag
+        assert if_generation == self.state.generation
         self.writes.append((configuration, if_match))
-        self.state = replace(self.state, configuration=configuration, etag=str(len(self.writes)) * 64)
-        if self.lose_reply:
-            raise OSError("synthetic reply lost")
+        if self.failure == "before-write":
+            raise OSError("synthetic reply lost before state changed")
+        self.generation_count += 1
+        current = replace(self.state, configuration=configuration, etag=_sha(_json(configuration)),
+                          generation=f"fixture-generation-{self.generation_count}")
+        self.state = current
+        if self.failure == "malformed-readback":
+            self.state = replace(current, etag=None)
+        if self.failure == "unrelated-readback":
+            self.state = replace(current, generation="another-write")
+        if self.failure == "missing-proof":
+            return None
+        return ServeWriteProof(operation_id, current.etag, current.generation)
 
 
-def test_exact_apply_and_rollback(example, tmp_path):
+@pytest.fixture
+def transaction(example, tmp_path):
     inv = inventory(tmp_path, example)
-    plan, candidate = prepare_serve(inv, approval(inv), baseline(), POLICY, '"fixture"')
+    plan, candidate = prepare_serve(inv, approval(inv), baseline(), POLICY, '"fixture"', state_dir=tmp_path)
+    keys = {"approved_sha256": _sha(_json(plan)), "installed_policy": candidate,
+            "installed_rendered_sha256": plan["evidence"]["rendered_sha256"]}
+    return plan, keys
+
+
+def test_exact_apply_unchanged_repeat_and_rollback(transaction):
+    plan, keys = transaction
     transport = FakeTransport()
-    digest = _sha(_json(plan))
-    receipt = apply_serve(plan, transport, approved_sha256=digest, installed_policy=candidate,
-                          installed_rendered_sha256=plan["evidence"]["rendered_sha256"])
+    receipt = apply_serve(plan, transport, **keys)
     assert transport.state.configuration == plan["evidence"]["serve"]
-    rollback_serve(plan, receipt, transport, approved_sha256=digest)
+    assert apply_serve(plan, transport, **keys) == receipt
+    assert len(transport.writes) == 1
+    rollback_serve(plan, receipt, transport, approved_sha256=keys["approved_sha256"])
     assert transport.state.configuration == {}
     assert [etag for _, etag in transport.writes] == [baseline().etag, receipt["applied_etag"]]
+    with pytest.raises(PolicyError, match="SERVE_ATTEMPT_HELD"):
+        rollback_serve(plan, receipt, transport, approved_sha256=keys["approved_sha256"])
+    assert len(transport.writes) == 2
 
 
-def test_stale_or_uncertain_configuration_has_no_retry(example, tmp_path):
-    inv = inventory(tmp_path, example)
-    plan, candidate = prepare_serve(inv, approval(inv), baseline(), POLICY, '"fixture"')
-    arguments = {"approved_sha256": _sha(_json(plan)), "installed_policy": candidate,
-                 "installed_rendered_sha256": plan["evidence"]["rendered_sha256"]}
-    changed = FakeTransport(replace(baseline(), etag="f" * 64))
+@pytest.mark.parametrize("failure", ["before-write", "missing-proof", "malformed-readback", "unrelated-readback"])
+def test_uncertain_apply_does_not_replay_after_restart(transaction, failure):
+    plan, keys = transaction
+    transport = FakeTransport(failure=failure)
+    with pytest.raises(PolicyError, match="SERVE_WRITE_UNCERTAIN"):
+        apply_serve(plan, transport, **keys)
+    assert len(transport.writes) == 1
+    # Even an identical original configuration and version cannot authorize a retry.
+    restarted = FakeTransport()
+    with pytest.raises(PolicyError, match="SERVE_ATTEMPT_HELD"):
+        apply_serve(plan, restarted, **keys)
+    assert not restarted.writes
+
+
+def test_content_etag_cannot_prove_apply_or_rollback_lineage(transaction):
+    plan, keys = transaction
+    stale = FakeTransport(replace(baseline(), generation="intervening-restore"))
     with pytest.raises(PolicyError, match="SERVE_PLAN_STALE"):
-        apply_serve(plan, changed, **arguments)
-    assert not changed.writes
+        apply_serve(plan, stale, **keys)
+    assert not stale.writes
+    content_only = FakeTransport(replace(baseline(), generation=baseline().etag))
+    with pytest.raises(PolicyError, match="SERVE_VERSION_REQUIRED"):
+        apply_serve(plan, content_only, **keys)
+    assert not content_only.writes
     wrong_node = FakeTransport(replace(baseline(), hostname="other.example.net"))
     with pytest.raises(PolicyError, match="SERVE_NODE_DRIFT"):
-        apply_serve(plan, wrong_node, **arguments)
+        apply_serve(plan, wrong_node, **keys)
     assert not wrong_node.writes
     transport = FakeTransport()
-    transport.lose_reply = True
-    with pytest.raises(PolicyError, match="SERVE_WRITE_UNCERTAIN"):
-        apply_serve(plan, transport, **arguments)
-    assert len(transport.writes) == 1
-    transport = FakeTransport()
-    receipt = apply_serve(plan, transport, **arguments)
-    transport.state = replace(transport.state, etag="f" * 64)
+    receipt = apply_serve(plan, transport, **keys)
+    transport.state = replace(transport.state, generation="identical-publication-by-another-operation")
     with pytest.raises(PolicyError, match="SERVE_ROLLBACK_STALE"):
-        rollback_serve(plan, receipt, transport, approved_sha256=arguments["approved_sha256"])
+        rollback_serve(plan, receipt, transport, approved_sha256=keys["approved_sha256"])
     assert len(transport.writes) == 1
+
+
+def test_uncertain_rollback_never_replays(transaction):
+    plan, keys = transaction
+    transport = FakeTransport()
+    receipt = apply_serve(plan, transport, **keys)
+    transport.failure = "before-write"
+    with pytest.raises(PolicyError, match="SERVE_WRITE_UNCERTAIN"):
+        rollback_serve(plan, receipt, transport, approved_sha256=keys["approved_sha256"])
+    restarted = FakeTransport(transport.state)
+    with pytest.raises(PolicyError, match="SERVE_ATTEMPT_HELD"):
+        rollback_serve(plan, receipt, restarted, approved_sha256=keys["approved_sha256"])
+    assert len(transport.writes) == 2
+    assert not restarted.writes

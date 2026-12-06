@@ -5,18 +5,32 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
+from itertools import combinations
+from pathlib import Path
 from typing import Protocol
+from uuid import uuid4
 
 from . import tunnel_edge
 from .model import Inventory, edge_mode
-from .serve_grant import render_serve_grant
-from .tailscale_policy import PolicyError, _if_match, _json, _sha
+from .render import RenderError, _check_safety
+from .serve_grant import CandidateError, parse_private_json, render_serve_grant
+from .tailscale_policy import (
+    PolicyError,
+    _directory,
+    _if_match,
+    _json,
+    _private_read,
+    _private_write,
+    _replace_receipt,
+    _sha,
+)
 
 _HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
 _ACCOUNT = re.compile(r"[a-zA-Z0-9_.+%-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+")
 _TAILNET_DNS_SUFFIX = ".ts.net"
 _ROUTE_PATH = re.compile(r"/[a-zA-Z0-9._~/-]*")
 _ETAG = re.compile(r"[a-f0-9]{64}")  # The node LocalAPI uses a raw SHA-256, unlike policy ETags.
+_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _TAILNET_NETWORKS = (ip_network("100.64.0.0/10"), ip_network("fd7a:115c:a1e0::/48"))
 
 
@@ -29,7 +43,9 @@ def _addresses(values: list[str]) -> tuple:
     return addresses
 
 
-def _service_routes(inventory: Inventory, node: str, hostname: str, service_name: str, rendered: dict) -> dict:
+def _service_routes(
+    inventory: Inventory, node: str, hostname: str, service_name: str, rendered: dict, units: dict,
+) -> dict:
     service = inventory.services.get(service_name, {})
     public = service.get("public", {})
     if not public.get("enabled") or public.get("edge_node") != node or hostname not in (
@@ -42,6 +58,9 @@ def _service_routes(inventory: Inventory, node: str, hostname: str, service_name
         for route in service.get("path_routes", ())
     ):
         raise PolicyError("SERVE_OPAQUE_ROUTE")
+    prefixes = [route["path_prefix"] for route in service.get("path_routes", ())]
+    if any(a.startswith(b) or b.startswith(a) for a, b in combinations(prefixes, 2)):
+        raise PolicyError("SERVE_AMBIGUOUS_ROUTE_PRECEDENCE")
     entrypoint = public["entrypoint"]
     edge = inventory.nodes[node]["edge"]
     listener = edge["entrypoints"][entrypoint]
@@ -72,8 +91,15 @@ def _service_routes(inventory: Inventory, node: str, hostname: str, service_name
     }:
         raise PolicyError("SERVE_SHARED_OR_AMBIGUOUS_ORIGIN")
     routes = {}
+    root_priorities = {
+        rule: routers[name].get("priority") or len(rule.encode())
+        for name, (rule, _, _) in expected.items() if " && " not in rule
+    }
     for name, (rule, backend_name, upstream) in expected.items():
         router = routers[name]
+        host_rule, separator, _ = rule.partition(" && ")
+        if separator and (router.get("priority") or len(rule.encode())) <= root_priorities[host_rule]:
+            raise PolicyError("SERVE_AMBIGUOUS_ROUTE_PRECEDENCE")
         backend = rendered["services"].get(backend_name)
         if (
             router.get("rule") != rule or router.get("service") != backend_name
@@ -85,8 +111,30 @@ def _service_routes(inventory: Inventory, node: str, hostname: str, service_name
         middleware = {name: rendered.get("middlewares", {}).get(name) for name in router.get("middlewares", ())}
         if any(value is None for value in middleware.values()):
             raise PolicyError("SERVE_OPAQUE_ROUTE")
-        routes[name] = {"router": router, "backend": backend, "upstream": upstream, "middlewares": middleware}
+        terminal = _named_terminal(service_name, upstream, edge, units)
+        routes[name] = {
+            "router": router, "backend": backend, "upstream": upstream, "middlewares": middleware,
+            "terminal": terminal,
+        }
     return {"service": service_name, "entrypoint": entrypoint, "origin_port": port, "routes": routes}
+
+
+def _named_terminal(service: str, upstream: dict, edge: dict, units: dict) -> dict:
+    bridge = upstream["bridge"]
+    if bridge.get("terminal_service") != service or bridge.get("requires_unit"):
+        raise PolicyError("SERVE_TERMINAL_UNQUALIFIED")
+    name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
+    socket = units.get(f"{name}.socket", "").splitlines()
+    proxy = units.get(f"{name}.service", "").splitlines()
+    target = tunnel_edge.bridge_target(upstream)
+    if (
+        f"ListenStream={edge['docker_gateway']}:{bridge['port']}" not in socket
+        or f"Service={name}.service" not in socket
+        or f"ExecStart=/usr/lib/systemd/systemd-socket-proxyd {target}" not in proxy
+        or any(line.startswith("Requires=") for line in proxy)
+    ):
+        raise PolicyError("SERVE_TERMINAL_UNQUALIFIED")
+    return {"service": service, "target": target, "socket": f"{name}.socket", "proxy": f"{name}.service"}
 
 
 def inspect_serve(inventory: Inventory) -> dict:
@@ -104,8 +152,15 @@ def inspect_serve(inventory: Inventory) -> dict:
     edge = config["edge"]
     if any(entry.get("tailnet_https_port") for entry in edge["entrypoints"].values()):
         raise PolicyError("SERVE_LEGACY_PUBLICATION_PRESENT")
-    rendered = tunnel_edge.dynamic_config(inventory.data, node)["http"]
-    routes = [_service_routes(inventory, node, hostname, name, rendered) for name in sorted(inputs["services"])]
+    static = tunnel_edge.static_config(config)
+    dynamic = tunnel_edge.dynamic_config(inventory.data, node)
+    try:
+        _check_safety(node, static, dynamic)
+    except RenderError:
+        raise PolicyError("SERVE_RENDER_UNSAFE") from None
+    rendered = dynamic["http"]
+    units = tunnel_edge.bridge_units(inventory.data, node)
+    routes = [_service_routes(inventory, node, hostname, name, rendered, units) for name in sorted(inputs["services"])]
     if len({route["origin_port"] for route in routes}) != 3:
         raise PolicyError("SERVE_SHARED_OR_AMBIGUOUS_ORIGIN")
     lower, upper = inputs["port_range"]
@@ -121,9 +176,9 @@ def inspect_serve(inventory: Inventory) -> dict:
         web[f"{hostname}:{port}"] = {"Handlers": {"/": {"Proxy": f"http://127.0.0.1:{route['origin_port']}"}}}
     # Bind exact rendered routing, container publication and bridge unit bytes.
     rendered_sha = _sha(_json({
-        "static": tunnel_edge.static_config(config), "dynamic": rendered,
+        "static": static, "dynamic": rendered,
         "compose": tunnel_edge.compose_document(config, "traefik:v3.7.8"),
-        "units": tunnel_edge.bridge_units(inventory.data, node),
+        "units": units,
     }))
     return {
         "version": 1, "node": node, "hostname": hostname, "addresses": [str(a) for a in addresses],
@@ -138,12 +193,24 @@ class ServeState:
     etag: str
     hostname: str
     addresses: tuple[str, ...]
+    generation: str  # A non-repeating lineage independent of the configuration checksum.
+
+
+@dataclass(frozen=True)
+class ServeWriteProof:
+    operation_id: str
+    etag: str
+    generation: str
 
 
 class ServeTransport(Protocol):
     def read(self) -> ServeState: ...
 
-    def replace(self, configuration: dict, *, if_match: str) -> None: ...
+    def replace(
+        self, configuration: dict, *, if_match: str, if_generation: str, operation_id: str,
+    ) -> ServeWriteProof:
+        """Conditionally replace both state versions and return operation-bound evidence."""
+        ...
 
 
 def _on_reviewed_node(state: ServeState, evidence: dict) -> None:
@@ -154,7 +221,7 @@ def _on_reviewed_node(state: ServeState, evidence: dict) -> None:
 
 
 def _no_foreign_serve(state: ServeState) -> None:
-    if not isinstance(state.etag, str) or not _ETAG.fullmatch(state.etag):
+    if not _valid_version(state.etag, state.generation):
         raise PolicyError("SERVE_VERSION_REQUIRED")
     if not isinstance(state.configuration, dict):
         raise PolicyError("SERVE_BASELINE_UNQUALIFIED")
@@ -165,7 +232,7 @@ def _no_foreign_serve(state: ServeState) -> None:
 
 
 def prepare_serve(
-    inventory: Inventory, approval: dict, saved: ServeState, policy: bytes, policy_etag: str,
+    inventory: Inventory, approval: dict, saved: ServeState, policy: bytes, policy_etag: str, *, state_dir: Path,
 ) -> tuple[dict, bytes]:
     """Return a reviewable private plan and a separate policy candidate."""
     evidence = inspect_serve(inventory)
@@ -183,23 +250,81 @@ def prepare_serve(
     candidate = render_serve_grant(policy, account, _addresses(evidence["addresses"]), ports)
     plan = {
         "evidence": evidence, "baseline_serve": saved.configuration, "baseline_serve_etag": saved.etag,
+        "baseline_serve_generation": saved.generation, "transaction_directory": _directory_identity(state_dir),
         "baseline_policy_sha256": _sha(policy), "baseline_policy_etag": policy_etag, "policy_sha256": _sha(candidate),
     }
     return plan, candidate
 
 
-def _replace_once(transport: ServeTransport, prior: ServeState, desired: dict) -> ServeState:
+def _valid_version(etag: str, generation: str) -> bool:
+    return (
+        isinstance(etag, str) and _ETAG.fullmatch(etag) is not None
+        and isinstance(generation, str) and _TOKEN.fullmatch(generation) is not None
+        and generation != etag
+    )
+
+
+def _directory_identity(value: Path) -> dict:
+    path = _directory(value)
+    info = path.stat()
+    return {"path": str(path), "device": info.st_dev, "inode": info.st_ino}
+
+
+def _attempt_file(plan: dict, digest: str, action: str) -> Path:
+    identity = plan["transaction_directory"]
+    path = Path(identity["path"])
+    if _directory_identity(path) != identity:
+        raise PolicyError("SERVE_ATTEMPT_DIRECTORY_DRIFT")
+    return path / f"{digest}.{action}.json"
+
+
+def _confirmed(path: Path, digest: str) -> dict:
     try:
-        transport.replace(desired, if_match=prior.etag)
+        record = parse_private_json(_private_read(path))
+    except (CandidateError, PolicyError):
+        raise PolicyError("SERVE_ATTEMPT_HELD") from None
+    if (
+        record.get("status") != "confirmed" or record.get("plan_sha256") != digest
+        or not _valid_version(record.get("applied_etag"), record.get("applied_generation"))
+    ):
+        raise PolicyError("SERVE_ATTEMPT_HELD")
+    return record
+
+
+def _replace_once(
+    transport: ServeTransport, prior: ServeState, desired: dict, path: Path, digest: str,
+) -> dict:
+    operation_id = uuid4().hex
+    claim = {"status": "held", "plan_sha256": digest, "operation_id": operation_id,
+             "prior_etag": prior.etag, "prior_generation": prior.generation}
+    # Exclusive, fsynced admission precedes the call. A held attempt is never replayed.
+    _private_write(path, _json(claim))
+    try:
+        proof = transport.replace(desired, if_match=prior.etag, if_generation=prior.generation,
+                                  operation_id=operation_id)
+        if (
+            not isinstance(proof, ServeWriteProof) or proof.operation_id != operation_id
+            or not _valid_version(proof.etag, proof.generation) or proof.generation == prior.generation
+        ):
+            raise PolicyError("SERVE_WRITE_PROOF_UNAVAILABLE")
         current = transport.read()
+        if (
+            current.hostname != prior.hostname or current.addresses != prior.addresses
+            or current.configuration != desired or current.etag != proof.etag or current.generation != proof.generation
+        ):
+            raise PolicyError("SERVE_READBACK_MISMATCH")
+        receipt = {**claim, "status": "confirmed", "applied_etag": proof.etag, "applied_generation": proof.generation}
+        _replace_receipt(path, receipt)
+        return receipt
     except (OSError, PolicyError):
         raise PolicyError("SERVE_WRITE_UNCERTAIN") from None
-    if (
-        current.hostname != prior.hostname or current.addresses != prior.addresses
-        or current.configuration != desired or not _ETAG.fullmatch(current.etag) or current.etag == prior.etag
-    ):
-        raise PolicyError("SERVE_WRITE_UNCERTAIN")
-    return current
+
+
+def _matches_receipt(current: ServeState, configuration: dict, receipt: dict) -> bool:
+    return (
+        current.configuration == configuration and current.etag == receipt["applied_etag"]
+        and current.generation == receipt["applied_generation"]
+    )
 
 
 def apply_serve(
@@ -213,23 +338,34 @@ def apply_serve(
         or installed_rendered_sha256 != evidence["rendered_sha256"]
     ):
         raise PolicyError("SERVE_PLAN_STALE")
+    path = _attempt_file(plan, approved_sha256, "apply")
     current = transport.read()
     _on_reviewed_node(current, evidence)
+    if path.exists():
+        receipt = _confirmed(path, approved_sha256)
+        if _matches_receipt(current, evidence["serve"], receipt):
+            return receipt
+        raise PolicyError("SERVE_ATTEMPT_HELD")
     _no_foreign_serve(current)
-    if current.configuration != plan["baseline_serve"] or current.etag != plan["baseline_serve_etag"]:
+    if (
+        current.configuration != plan["baseline_serve"] or current.etag != plan["baseline_serve_etag"]
+        or current.generation != plan["baseline_serve_generation"]
+    ):
         raise PolicyError("SERVE_PLAN_STALE")
-    after = _replace_once(transport, current, evidence["serve"])
-    return {"plan_sha256": approved_sha256, "applied_etag": after.etag}
+    return _replace_once(transport, current, evidence["serve"], path, approved_sha256)
 
 
 def rollback_serve(plan: dict, receipt: dict, transport: ServeTransport, *, approved_sha256: str) -> None:
     """Restore only the saved state of a confirmed, unchanged application."""
-    if approved_sha256 != _sha(_json(plan)) or receipt.get("plan_sha256") != approved_sha256:
+    if approved_sha256 != _sha(_json(plan)) or receipt != _confirmed(
+        _attempt_file(plan, approved_sha256, "apply"), approved_sha256,
+    ):
         raise PolicyError("SERVE_RECEIPT_MISMATCH")
+    path = _attempt_file(plan, approved_sha256, "rollback")
+    if path.exists():
+        raise PolicyError("SERVE_ATTEMPT_HELD")
     current = transport.read()
     _on_reviewed_node(current, plan["evidence"])
-    if current.configuration != plan["evidence"]["serve"] or current.etag != receipt.get("applied_etag"):
+    if plan["baseline_serve"] or not _matches_receipt(current, plan["evidence"]["serve"], receipt):
         raise PolicyError("SERVE_ROLLBACK_STALE")
-    if plan["baseline_serve"] or not _ETAG.fullmatch(current.etag):
-        raise PolicyError("SERVE_ROLLBACK_STALE")
-    _replace_once(transport, current, plan["baseline_serve"])
+    _replace_once(transport, current, plan["baseline_serve"], path, approved_sha256)

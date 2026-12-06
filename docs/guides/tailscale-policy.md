@@ -163,7 +163,10 @@ node, its literal tailnet `hostname` and complete `addresses`, three service
 identifiers, an inclusive `port_range`, and the known `occupied_ports`.
 Each service must already have its own loopback Traefik entrypoint and the
 tailnet hostname on its rendered routers. Keep the backend on IPv4 loopback
-with its existing socket bridge. `health_probe: false` is optional on a tunnel
+with its existing socket bridge. Its optional inventory version 1 `terminal_service`
+field must name the selected service for Serve planning, and the generated
+socket and proxy must show that endpoint directly. An opaque external
+`requires_unit` or overlapping path routing holds. `health_probe: false` is optional on a tunnel
 entrypoint. Use it only when another entrypoint retains the operational health
 probe. The compiler holds an entrypoint with unrelated, missing, shared or
 opaque routes and does not allocate new Traefik listeners or firewall rules.
@@ -178,8 +181,9 @@ bridge evidence, before sealing the approval.
 `tailscale-policy prepare-serve` takes `--inventory`, `--approval`,
 `--approval-sha256`, `--serve-snapshot`, `--snapshot`, and `--output-dir`.
 The private Serve snapshot contains the empty normalized `configuration`, the
-node `hostname`, full `addresses`, and the node LocalAPI `etag` from the same
-verified observation. The policy snapshot is produced by the existing
+node `hostname`, full `addresses`, node LocalAPI `etag` and separately
+qualified non-repeating `generation` from the same verified observation.
+The content-derived Serve ETag by itself cannot supply that generation. The policy snapshot is produced by the existing
 `tailscale-policy read` command. The output folder must already exist, be
 empty and have mode 0700. It receives the candidate policy, desired Serve
 configuration, original Serve configuration for rollback, and the plan. The
@@ -191,11 +195,16 @@ Chief qualifies the live transport to the exact node and verifies the loaded
 Traefik render before applying the independently reviewed policy through the
 existing policy route. The Source transaction takes the exact installed
 policy bytes, rendered digest and reviewed plan digest. It compares the live
-Serve state and submits a conditional write, then requires exact readback.
-Rollback uses the confirmed post-write version and refuses any later drift.
-A lost or ambiguous write result requires read-only reconciliation before
-any further attempt. The transaction is verified with a fake transport. The
-offline CLI does not connect to or operate the local daemon.
+Serve state and writes an exclusive, fsynced attempt record in the plan's
+approved private output directory before a conditional write. The transport
+must compare both versions atomically and return a write-bound operation ID,
+ETag and new generation. The receipt becomes confirmed only after exact
+readback. Rollback checks the persisted confirmed apply receipt and refuses
+later drift, even if the bytes and content ETag match. An uncertain attempt
+remains held across retries and process restarts. These transactions are
+verified with a fake transport. The offline CLI does not connect to or operate
+the local daemon. Chief must qualify a transport with real continuity evidence
+before any live attempt.
 
 Node Serve is distinct from advertised Tailscale Services. The Services-only
 configuration import is unsuitable for node-level replacement. The upstream

@@ -587,19 +587,20 @@ def run(args: argparse.Namespace) -> int:
                 approval = _private_read(args.approval)
                 if _sha(approval) != args.approval_sha256:
                     raise PolicyError("SERVE_APPROVAL_HASH_MISMATCH")
+                output = _directory(args.output_dir)
+                if any(output.iterdir()):
+                    raise PolicyError("SERVE_PLAN_DIRECTORY_NOT_EMPTY")
                 try:
                     saved = parse_private_json(_private_read(args.serve_snapshot))
                     policy, manifest = _snapshot(args.snapshot)
                     plan, candidate = prepare_serve(
                         inventory, parse_private_json(approval), ServeState(
                             saved["configuration"], saved["etag"], saved["hostname"], tuple(saved["addresses"]),
-                        ), policy, manifest["etag"],
+                            saved["generation"],
+                        ), policy, manifest["etag"], state_dir=output,
                     )
                 except (CandidateError, KeyError, TypeError) as exc:
                     raise PolicyError("SERVE_INPUT_UNQUALIFIED") from exc
-                output = _directory(args.output_dir)
-                if any(output.iterdir()):
-                    raise PolicyError("SERVE_PLAN_DIRECTORY_NOT_EMPTY")
                 plan["approval_sha256"] = args.approval_sha256
                 _private_write(output / "serve.json", _json(plan["evidence"]["serve"]))
                 _private_write(output / "rollback.json", _json(plan["baseline_serve"]))
