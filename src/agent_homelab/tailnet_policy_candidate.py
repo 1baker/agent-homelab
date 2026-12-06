@@ -6,7 +6,13 @@ import json
 import re
 from ipaddress import IPv4Address, ip_network
 
-from .tailnet_binding_plan import _TAILNET_IPV4, ApprovedService, BindingPlanError, OptionAApproval
+from .tailnet_binding_plan import (
+    _TAILNET_IPV4,
+    ApprovedService,
+    BindingPlanError,
+    OptionAApproval,
+    effective_listener_sha256,
+)
 
 _STRING = r'"(?:[^"\\\x00-\x1f]|\\.)*"'
 _COMMENTS = re.compile(rf"{_STRING}|//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)")
@@ -136,7 +142,7 @@ def _desired_grant(bindings: dict):
     try:
         account = bindings["account"]
         rows = bindings["bindings"]
-        if type(bindings["schema_version"]) is not int or bindings["schema_version"] != 1:
+        if type(bindings["schema_version"]) is not int or bindings["schema_version"] != 2:
             raise ValueError
         if not _ACCOUNT.fullmatch(account) or not isinstance(rows, list) or not rows:
             raise ValueError
@@ -178,16 +184,20 @@ def render_policy_candidate(baseline: bytes, bindings: dict, approval: OptionAAp
     if bindings.get("approval_sha256") != approval.sha256:
         raise CandidateError("option_a_binding_approval_mismatch")
     try:
-        if any(
-            not isinstance(row.get("paths"), list) or not isinstance(row["listener"]["routes"], dict)
-            for row in bindings["bindings"]
-        ):
-            raise BindingPlanError("option_a_routes_invalid")
-        approval.require(bindings["account"], (
-            ApprovedService(row["service"], tuple(row["paths"]), tuple(sorted(row["listener"]["routes"])))
-            for row in bindings["bindings"]
-        ))
-    except (KeyError, TypeError, BindingPlanError) as exc:
+        selected = []
+        for row in bindings["bindings"]:
+            listener = row["listener"]
+            destination = {"address": row["address"], "port": row["port"], "protocol": row["protocol"],
+                           "publication": "tailnet"}
+            digest = effective_listener_sha256(listener)
+            if (
+                not isinstance(row.get("paths"), list) or listener["service"] != row["service"]
+                or listener["destination"] != destination or row["listener_sha256"] != digest
+            ):
+                raise BindingPlanError("effective_listener_binding_mismatch")
+            selected.append(ApprovedService(row["service"], tuple(row["paths"]), digest))
+        approval.require(bindings["account"], selected)
+    except (KeyError, TypeError, ValueError) as exc:
         raise CandidateError("option_a_binding_scope_unqualified") from exc
     source, uncommented, normalized, decoder, policy = _read_policy(baseline)
     grants, acls = policy.get("grants", []), policy.get("acls", [])

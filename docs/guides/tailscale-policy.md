@@ -104,38 +104,43 @@ retaining or printing their response bodies.
 
 ### Derive a candidate from inventory
 
-An inventory with a `tailnet_binding_plan` can render a private
-`tailnet-bindings.json` alongside the render manifest. Supply a qualified
-node and tailnet address, an exact approved account and service paths, and the
-complete occupied ports and ingress observations. The planner preserves a
-qualified incumbent and selects a remaining port from the approved range.
-Incumbent retention requires occupied-port owner evidence matching the
-ingress's service and origin port. A declared reservation without a
-qualified owner association holds the incumbent. The artifact is outside the
-deployable node files. The manifest records its SHA-256, and the render does
-not activate any binding.
+An inventory with `tailnet_binding_plan` describes dedicated new destinations
+for the selected Option A services. Supply the verified node and tailnet
+address, service paths, port range, complete occupied-port evidence and
+observed private origins. The planner refuses incumbent use and skips occupied
+and reserved destinations. A listener must have one loopback-only Compose
+publication and only routers and backends owned by that service. The existing
+direct-edge `443:443` publication is broad and fails this admission check.
+A dedicated tunnel entrypoint can use `health_probe: false` to exclude the
+hostless health route; keep any operational health probe on a separate
+entrypoint. Inventories without the optional planning block keep their existing
+render and publication behavior.
 
-This is an optional addition to inventory schema version 1. Existing
-inventories require no migration and render the same files without this block.
+Generate a private review record before signing off on any listener. Put the
+output in an existing owner-only directory outside Git.
 
-Validate and render with a separate private Option A approval record.
-It contains `scope` with value `option-a`, the independently approved
-`account`, and the three distinct approved `services` with their exact
-`service` identifiers, `paths`, and exact renderer `rules` for each literal
-host and path matcher. A bare `Host` rule covers every path on that literal
-host and requires explicit approval of that rule and `/`. Earlier draft
-approval records must add separately reviewed `rules` before use. The owner supplies its verified digest
-via `--tailnet-approval-sha256` and the file via `--tailnet-approval` to
-both `validate` and `render`. Use an absolute private output directory
-outside Git for this render. The approval record must come from the recorded
-decision, independently of the inventory and rendered binding artifact.
+```sh
+agent-homelab tailscale-policy describe-listeners \
+  --inventory /private/inventory.yaml --output /private/listeners.json
+```
 
-The planner allocates only new ports and refuses incumbent destinations and
-shared or opaque origin listeners. A tunnel listener with `health_probe: false`
-excludes the hostless health route and can be independently qualified for one
-service. Inventory schema version 1 still enables health probes by default.
-When opting a dedicated listener out, keep any operational health checks on
-a separate entrypoint that retains the default.
+In plain English: this records what the renderer would serve, with the owning
+service, literal hosts, effective route targets, origin and proposed tailnet
+publication. It creates no approved bindings or policy candidate. Review the
+full listener and carry its `listener_sha256` into a separate approval record
+only when the complete outcome matches the recorded decision. A bare `Host`
+rule covers all paths on that literal host and must be explicitly in scope.
+
+The private approval uses `version: 2`, `scope: option-a`, the approved
+`account`, and the three eligible `services`. Each service entry contains its
+`service` identifier, exact `paths`, and the independently reviewed
+`listener_sha256`; use JSON `null` for a service that has no approved listener
+yet. Old matcher-only approvals and artifacts require fresh review. Pass the
+approval file and verified approval digest to `validate` and `render` as
+`--tailnet-approval` and `--tailnet-approval-sha256`. The render writes private
+`tailnet-bindings.json` outside the deployable node files, and the manifest
+records its digest. The same approval cannot admit a changed listener even if
+its host and path matchers stay the same.
 
 Keep the rendered artifact and the saved policy snapshot in private
 directories outside Git. Reuse the same inventory, its rendered binding
@@ -151,7 +156,7 @@ agent-homelab tailscale-policy candidate --snapshot /private/policy-snapshot \
 
 In plain English: this command recompiles the inventory and verifies that it
 produces the exact binding artifact. It verifies the saved policy digest,
-checks each service and path against the independent approval, preserves
+checks each full listener against independent approval, preserves
 unrelated policy text, and writes one private candidate. It needs no
 credentials or network connection. If an existing ACL or grant may already
 cover the destination or its access cannot be resolved, it refuses the

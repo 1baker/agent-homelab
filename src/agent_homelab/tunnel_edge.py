@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .rendered_routing import RenderedRouting
+
 AUTHELIA_FORWARD_AUTH = "http://authelia:9091/api/authz/forward-auth"
 AUTH_RESPONSE_HEADERS = ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"]
 IDENTITY_HEADERS = [
@@ -117,7 +119,10 @@ def _load_balancer(url: str) -> dict[str, Any]:
     return {"loadBalancer": {"passHostHeader": True, "servers": [{"url": url}]}}
 
 
-def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
+def dynamic_config(
+    data: dict[str, Any], node_name: str, routing: RenderedRouting | None = None,
+) -> dict[str, Any]:
+    routing = RenderedRouting() if routing is None else routing
     node = data["nodes"][node_name]
     edge = node["edge"]
     rate = edge.get("rate_limit", {"average": 20, "burst": 40})
@@ -141,15 +146,13 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
     }
     health_entrypoints = sorted(name for name, definition in edge["entrypoints"].items()
                                if definition.get("health_probe", True))
-    routers: dict[str, Any] = {}
     if health_entrypoints:
-        routers["agent-homelab-health"] = {
+        routing.router("agent-homelab-health", {
             "rule": "Path(`/.well-known/agent-homelab/health`)",
             "entryPoints": health_entrypoints,
             "service": "ping@internal",
             "priority": 1000,
-        }
-    services: dict[str, Any] = {}
+        })
 
     def protected_chain(hostname: str, headers_name: str) -> list[str]:
         pin = host_pin_name(hostname)
@@ -169,23 +172,23 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
 
     authelia = edge.get("authelia")
     if authelia:
-        services["authelia"] = _load_balancer("http://authelia:9091")
+        routing.backend("authelia", _load_balancer("http://authelia:9091"))
         for host in [authelia["hostname"], *authelia.get("aliases", [])]:
-            routers[f"authelia{suffix(host, authelia['hostname'])}"] = {
+            routing.router(f"authelia{suffix(host, authelia['hostname'])}", {
                 "rule": f"Host(`{host}`)",
                 "entryPoints": [authelia["entrypoint"]],
                 "service": "authelia",
                 "middlewares": ["edge-rate-limit", "edge-secure-headers"],
-            }
+            })
     dashboard = edge.get("dashboard")
     if dashboard:
         for host in [dashboard["hostname"], *dashboard.get("aliases", [])]:
-            routers[f"traefik-dashboard{suffix(host, dashboard['hostname'])}"] = {
+            routing.router(f"traefik-dashboard{suffix(host, dashboard['hostname'])}", {
                 "rule": f"Host(`{host}`)",
                 "entryPoints": [dashboard["entrypoint"]],
                 "service": "api@internal",
                 "middlewares": protected_chain(host, "edge-secure-headers"),
-            }
+            })
 
     for name, service in sorted(data["services"].items()):
         public = service.get("public", {})
@@ -202,7 +205,7 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
             middlewares[key] = {"headers": options}
             return key
 
-        services[f"{name}-edge"] = _load_balancer(_upstream_url(service["upstream"], edge))
+        routing.backend(f"{name}-edge", _load_balancer(_upstream_url(service["upstream"], edge)), name)
         headers_name = headers_middleware(f"{name}-headers", public.get("headers"))
         # Aliases (e.g. a tailnet-only name) get their own routers and their own host pin.
         for host in [hostname, *public.get("aliases", [])]:
@@ -212,28 +215,28 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
                 if protected
                 else ["edge-rate-limit", "edge-strip-identity", headers_name]
             )
-            routers[f"{name}-public{tag}"] = {
+            routing.router(f"{name}-public{tag}", {
                 "rule": f"Host(`{host}`)",
                 "entryPoints": [entrypoint],
                 "service": f"{name}-edge",
                 "middlewares": chain,
-            }
+            }, name)
             for index, route in enumerate(service.get("path_routes", [])):
                 key = f"{name}-{route['name']}"
-                services[f"{key}-edge"] = _load_balancer(_upstream_url(route["upstream"], edge))
+                routing.backend(f"{key}-edge", _load_balancer(_upstream_url(route["upstream"], edge)), name)
                 route_headers = headers_middleware(f"{key}-headers", route.get("headers"))
                 base = (
                     protected_chain(host, route_headers)
                     if protected
                     else ["edge-rate-limit", "edge-strip-identity", route_headers]
                 )
-                routers[f"{key}-public{tag}"] = {
+                routing.router(f"{key}-public{tag}", {
                     "rule": f"Host(`{host}`) && PathPrefix(`{route['path_prefix']}`)",
                     "entryPoints": [entrypoint],
                     "service": f"{key}-edge",
                     "priority": 100 + index,
                     "middlewares": base + list(route.get("middlewares", [])),
-                }
+                }, name)
         for auth_name, definition in sorted(service.get("forward_auth", {}).items()):
             middlewares[auth_name] = {
                 "forwardAuth": {
@@ -245,26 +248,26 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
             }
         mcp = public.get("oauth_mcp")
         if mcp:
-            services[f"{name}-mcp"] = _load_balancer(_upstream_url(mcp["upstream"], edge))
+            routing.backend(f"{name}-mcp", _load_balancer(_upstream_url(mcp["upstream"], edge)), name)
             metadata = " || ".join(f"Path(`{path}`)" for path in OAUTH_METADATA_PATHS)
             for host in [hostname, *public.get("aliases", [])]:
                 tag = suffix(host, hostname)
-                routers[f"{name}-oauth-metadata{tag}"] = {
+                routing.router(f"{name}-oauth-metadata{tag}", {
                     "rule": f"Host(`{host}`) && ({metadata})",
                     "entryPoints": [entrypoint],
                     "service": f"{name}-mcp",
                     "priority": MCP_ROUTER_PRIORITY,
                     "middlewares": ["edge-rate-limit", "edge-strip-identity", "edge-secure-headers"],
-                }
-                routers[f"{name}-oauth-mcp{tag}"] = {
+                }, name)
+                routing.router(f"{name}-oauth-mcp{tag}", {
                     "rule": f"Host(`{host}`) && Path(`{MCP_PATH}`)",
                     "entryPoints": [entrypoint],
                     "service": f"{name}-mcp",
                     "priority": MCP_ROUTER_PRIORITY,
                     "middlewares": ["edge-rate-limit", "edge-strip-identity", "edge-secure-headers"],
-                }
+                }, name)
 
-    return {"http": {"routers": routers, "services": services, "middlewares": middlewares}}
+    return {"http": {"routers": routing.routers, "services": routing.backends, "middlewares": middlewares}}
 
 
 def cloudflared_ingress(data: dict[str, Any], node_name: str) -> dict[str, Any]:

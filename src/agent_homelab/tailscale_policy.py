@@ -587,6 +587,9 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
     read = sub.add_parser("read", help="save canonical raw policy and ETag privately")
     read.add_argument("--inventory", default="homelab.yaml")
     read.add_argument("--snapshot-dir", required=True)
+    inspect = sub.add_parser("describe-listeners", help="write private unapproved listener evidence offline")
+    inspect.add_argument("--inventory", required=True)
+    inspect.add_argument("--output", required=True)
     candidate = sub.add_parser("candidate", help="derive a private candidate from exact rendered bindings offline")
     candidate.add_argument("--inventory", required=True)
     candidate.add_argument("--snapshot", required=True)
@@ -620,6 +623,14 @@ def run(args: argparse.Namespace) -> int:
     try:
         if args.tailscale_command == "enroll":
             result = enroll(args.credential_file)
+        elif args.tailscale_command == "describe-listeners":
+            from .render import describe_tailnet_listeners
+
+            evidence = _json(describe_tailnet_listeners(load_inventory(args.inventory)))
+            if len(evidence) > MAX_BODY:
+                raise PolicyError("PRIVATE_FILE_TOO_LARGE")
+            _private_write(args.output, evidence)
+            result = {"status": "LISTENERS_DESCRIBED", "sha256": _sha(evidence)}
         elif args.tailscale_command == "candidate":
             approval = read_option_a_approval(args.approval, args.approval_sha256)
             result = prepare_policy_candidate(

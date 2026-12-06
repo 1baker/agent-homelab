@@ -15,7 +15,7 @@ import yaml
 
 from agent_homelab.cli import main
 from agent_homelab.model import InventoryError, load_inventory
-from agent_homelab.render import render_inventory
+from agent_homelab.render import _compose_for_node, describe_tailnet_listeners, render_inventory
 from agent_homelab.tailnet_binding_plan import (
     ApprovedService,
     BindingPlanError,
@@ -111,19 +111,6 @@ class TailnetInventoryRenderTests(TestCase):
         self.enterContext(scope)
         candidate_scope = patch("agent_homelab.tailnet_policy_candidate._TAILNET_IPV4", IPv4Network("192.0.2.0/24"))
         self.enterContext(candidate_scope)
-        self.approval_record = {
-            "scope": "option-a", "account": "operator@example.invalid",
-            "services": [
-                {"service": "browser", "paths": ["/", "/guacamole"], "rules": [
-                    "Host(`browser.example.net`)", "Host(`browser.example.net`) && PathPrefix(`/guacamole`)",
-                ]},
-                {"service": "model", "paths": ["/api"], "rules": ["Host(`model.example.net`) && Path(`/api`)"]},
-                {"service": "capture", "paths": ["/"], "rules": ["Host(`capture.example.net`)"]},
-            ],
-        }
-        self.approval_bytes = json.dumps(self.approval_record).encode()
-        digest = hashlib.sha256(self.approval_bytes).hexdigest()
-        self.approval = OptionAApproval.from_record(self.approval_record, digest)
         self.example = yaml.safe_load((Path(__file__).parent / "fixtures" / "tunnel.yaml").read_text())
         browser = self.example["services"]["browser"]
         browser["public"].pop("aliases")
@@ -147,6 +134,22 @@ class TailnetInventoryRenderTests(TestCase):
                 }
             ],
         }
+
+        with TemporaryDirectory() as scratch:
+            inventory = Path(scratch) / "inventory.yaml"
+            inventory.write_text(yaml.safe_dump(self.example))
+            proposal = describe_tailnet_listeners(load_inventory(inventory))["listeners"][0]
+        self.approval_record = {
+            "version": 2, "scope": "option-a", "account": "operator@example.invalid",
+            "services": [
+                {"service": "browser", "paths": ["/", "/guacamole"], "listener_sha256": proposal["listener_sha256"]},
+                {"service": "model", "paths": ["/api"], "listener_sha256": None},
+                {"service": "capture", "paths": ["/"], "listener_sha256": None},
+            ],
+        }
+        self.approval_bytes = json.dumps(self.approval_record).encode()
+        digest = hashlib.sha256(self.approval_bytes).hexdigest()
+        self.approval = OptionAApproval.from_record(self.approval_record, digest)
 
     def test_refuses_local_only_service_without_independent_approval(self):
         config = self.example["tailnet_binding_plan"]
@@ -226,10 +229,34 @@ class TailnetInventoryRenderTests(TestCase):
     def test_refuses_shared_or_hostless_listener(self):
         notes = self.example["services"]["notes"]["public"]
         notes["entrypoint"] = "viewer"
-        self.assert_scope_refused("effective_listener_shared_or_unqualified")
+        self.assert_scope_refused("effective_listener_router_owner_unqualified")
         notes["entrypoint"] = "apps"
         del self.example["nodes"]["edge"]["edge"]["entrypoints"]["viewer"]["health_probe"]
-        self.assert_scope_refused("effective_listener_routes_opaque")
+        self.assert_scope_refused("effective_listener_router_owner_unqualified")
+
+    def test_refuses_infrastructure_on_the_same_listener(self):
+        self.example["nodes"]["edge"]["edge"]["authelia"]["entrypoint"] = "viewer"
+        self.assert_scope_refused("effective_listener_router_owner_unqualified")
+
+    def test_refuses_ambiguous_rendered_router_name(self):
+        self.example["services"]["browser"]["public"]["aliases"] = ["a-b.example.net", "a.b.example.net"]
+        self.assert_scope_refused("effective_listener_router_owner_unqualified")
+
+    def test_refuses_same_matcher_with_changed_backend_until_new_approval(self):
+        browser = self.example["services"]["browser"]
+        route = browser["path_routes"][0]
+        route["upstream"]["bridge"] = {"port": 19112, "unit_name": "viewer-fixture-bridge"}
+        self.assert_scope_refused("effective_listener_scope_not_approved")
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            path = root / "inventory.yaml"
+            path.write_text(yaml.safe_dump(self.example))
+            inventory = load_inventory(path)
+            proposal = describe_tailnet_listeners(inventory)["listeners"][0]
+            self.assertNotEqual(proposal["listener_sha256"], self.approval_record["services"][0]["listener_sha256"])
+            self.approval_record["services"][0]["listener_sha256"] = proposal["listener_sha256"]
+            approval = OptionAApproval.from_record(self.approval_record, "d" * 64)
+            render_inventory(inventory, root / "rendered", approval=approval)
 
     def test_refuses_occupied_and_declared_reserved_destination_range(self):
         self.example["nodes"]["edge"]["edge"]["entrypoints"]["apps"]["tailnet_https_port"] = 10444
@@ -253,22 +280,22 @@ class TailnetInventoryRenderTests(TestCase):
         plan["node"] = "homelab"
         plan["approved"][0]["paths"] = ["/"]
         plan["observed"][0].update(node="homelab", origin_port=443, paths=["/"])
-        row = self.approval_record["services"][0]
-        row.update(paths=["/"], rules=["Host(`browser.example.net`)"])
-        approval = OptionAApproval.from_record(self.approval_record, "f" * 64)
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
-            inventory, output = root / "inventory.yaml", root / "rendered"
-            inventory.write_text(yaml.safe_dump(direct))
-            render_inventory(load_inventory(inventory), output, approval=approval)
-            record = json.loads((output / "tailnet-bindings.json").read_text())
-            self.assertEqual(record["bindings"][0]["listener"]["entrypoint"], "websecure")
-            row.update(paths=["/api"], rules=["Host(`browser.example.net`) && Path(`/api`)"])
-            plan["approved"][0]["paths"] = plan["observed"][0]["paths"] = ["/api"]
-            inventory.write_text(yaml.safe_dump(direct))
-            narrower = OptionAApproval.from_record(self.approval_record, "e" * 64)
-            with self.assertRaisesRegex(InventoryError, "effective_listener_paths_mismatch"):
-                render_inventory(load_inventory(inventory), output, approval=narrower)
+            path = root / "inventory.yaml"
+            path.write_text(yaml.safe_dump(direct))
+            inventory = load_inventory(path)
+            with self.assertRaisesRegex(InventoryError, "effective_listener_origin_not_loopback_only"):
+                describe_tailnet_listeners(inventory)
+            loopback = _compose_for_node(direct, "homelab")
+            loopback["services"]["traefik"]["ports"] = ["80:80", "127.0.0.1:443:443"]
+            with patch("agent_homelab.render._compose_for_node", return_value=loopback):
+                proposal = describe_tailnet_listeners(inventory)["listeners"][0]
+                self.assertEqual(proposal["listener"]["entrypoint"], "websecure")
+                plan["approved"][0]["paths"] = plan["observed"][0]["paths"] = ["/api"]
+                path.write_text(yaml.safe_dump(direct))
+                with self.assertRaisesRegex(InventoryError, "effective_listener_paths_mismatch"):
+                    describe_tailnet_listeners(load_inventory(path))
 
     def assert_scope_refused(self, reason):
         with TemporaryDirectory() as scratch:
@@ -301,8 +328,19 @@ class TailnetInventoryRenderTests(TestCase):
                 "sha256": hashlib.sha256(policy.read_bytes()).hexdigest(),
             }))
             metadata.chmod(0o600)
-            with redirect_stdout(io.StringIO()):
+            proposal_file = root / "unapproved.json"
+            with redirect_stdout(io.StringIO()), patch(
+                "agent_homelab.tailscale_policy.PolicyClient", side_effect=AssertionError("provider access"),
+            ):
+                self.assertEqual(main(["tailscale-policy", "describe-listeners", "--inventory", str(inventory),
+                                       "--output", str(proposal_file)]), 0)
                 self.assertEqual(main(["validate", *render_args]), 0)
+            proposal = json.loads(proposal_file.read_text())
+            self.assertNotIn("bindings", proposal)
+            self.assertNotIn("approval_sha256", proposal)
+            self.assertEqual(proposal["listeners"][0]["listener_sha256"],
+                             self.approval_record["services"][0]["listener_sha256"])
+            self.assertEqual(stat.S_IMODE(proposal_file.stat().st_mode), 0o600)
             with redirect_stdout(io.StringIO()) as result:
                 self.assertEqual(main(["render", *render_args, "--output", str(output)]), 0)
             digest = json.loads(result.getvalue())["tailnet_bindings_sha256"]
@@ -332,7 +370,7 @@ class TailnetInventoryRenderTests(TestCase):
                 inventory.write_text(yaml.safe_dump(self.example))
                 with redirect_stderr(io.StringIO()) as errors:
                     self.assertEqual(main([*candidate_args, "--bindings-sha256", digest]), 2)
-                self.assertIn("BINDINGS_RENDER_MISMATCH", errors.getvalue())
+                self.assertIn("TAILSCALE_OPERATION_UNAVAILABLE", errors.getvalue())
                 self.assertFalse(candidate.exists())
                 del self.example["services"]["browser"]["public"]["headers"]
                 inventory.write_text(yaml.safe_dump(self.example))
@@ -384,5 +422,5 @@ class TailnetInventoryRenderTests(TestCase):
             plan["account"] = "operator@example.invalid"
             plan["approved"][0]["service"] = "unknown"
             inventory.write_text(yaml.safe_dump(self.example))
-            with self.assertRaisesRegex(InventoryError, "approved_service_unknown"):
-                render_inventory(load_inventory(inventory), Path(scratch) / "rendered")
+            with self.assertRaisesRegex(InventoryError, "option_a_service_not_approved"):
+                render_inventory(load_inventory(inventory), Path(scratch) / "rendered", approval=self.approval)

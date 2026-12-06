@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from agent_homelab import tailscale_policy
 from agent_homelab.model import Inventory
-from agent_homelab.tailnet_binding_plan import OptionAApproval
+from agent_homelab.tailnet_binding_plan import BindingPlanError, OptionAApproval, effective_listener_sha256
 from agent_homelab.tailnet_policy_candidate import CandidateError, decode_binding_record, render_policy_candidate
 
 
@@ -17,29 +17,22 @@ class TailnetPolicyCandidateTests(TestCase):
     def setUp(self):
         scope = patch("agent_homelab.tailnet_policy_candidate._TAILNET_IPV4", IPv4Network("192.0.2.0/24"))
         self.enterContext(scope)
-        self.approval_record = {
-            "scope": "option-a", "account": "operator@example.invalid",
+        account = "operator@example.invalid"
+        rows = []
+        for service, port, paths in (("model", 10445, ["/api"]), ("browser", 10443, ["/"])):
+            destination = {"address": "192.0.2.10", "port": port, "protocol": "tcp"}
+            listener = {"service": service, "destination": {**destination, "publication": "tailnet"}}
+            rows.append({**destination, "service": service, "paths": paths, "listener": listener,
+                         "listener_sha256": effective_listener_sha256(listener)})
+        approval_record = {
+            "version": 2, "scope": "option-a", "account": account,
             "services": [
-                {"service": "browser", "paths": ["/"], "rules": ["Host(`browser.example.net`)"]},
-                {"service": "model", "paths": ["/api"], "rules": ["Host(`model.example.net`) && Path(`/api`)"]},
-                {"service": "capture", "paths": ["/"], "rules": ["Host(`capture.example.net`)"]},
-            ],
+                {key: row[key] for key in ("service", "paths", "listener_sha256")} for row in rows
+            ] + [{"service": "capture", "paths": ["/"], "listener_sha256": None}],
         }
-        self.approval_bytes = json.dumps(self.approval_record).encode()
-        digest = hashlib.sha256(self.approval_bytes).hexdigest()
-        self.approval = OptionAApproval.from_record(self.approval_record, digest)
-        self.bindings = {**type(self).bindings, "approval_sha256": digest}
-
-    bindings = {
-        "schema_version": 1,
-        "account": "operator@example.invalid",
-        "bindings": [
-            {"address": "192.0.2.10", "port": 10445, "protocol": "tcp", "service": "model", "paths": ["/api"],
-             "listener": {"routes": {"Host(`model.example.net`) && Path(`/api`)": {}}}},
-            {"address": "192.0.2.10", "port": 10443, "protocol": "tcp", "service": "browser", "paths": ["/"],
-             "listener": {"routes": {"Host(`browser.example.net`)": {}}}},
-        ],
-    }
+        digest = hashlib.sha256(json.dumps(approval_record).encode()).hexdigest()
+        self.approval = OptionAApproval.from_record(approval_record, digest)
+        self.bindings = {"schema_version": 2, "account": account, "bindings": rows, "approval_sha256": digest}
 
     def test_adds_one_account_and_exact_ports_without_changing_existing_bytes(self):
         before = b'{\n  // existing inventory\n  "hosts": {"example": "192.0.2.11"},\n}\n'
@@ -102,6 +95,13 @@ class TailnetPolicyCandidateTests(TestCase):
                 render_policy_candidate(b"{}", changed, self.approval)
         with self.assertRaisesRegex(CandidateError, "option_a_binding_approval_mismatch"):
             render_policy_candidate(b"{}", {**self.bindings, "approval_sha256": "0" * 64}, self.approval)
+
+    def test_refuses_matcher_only_approval_and_legacy_artifact(self):
+        legacy = {"scope": "option-a", "account": "operator@example.invalid", "services": []}
+        with self.assertRaisesRegex(BindingPlanError, "option_a_approval_invalid"):
+            OptionAApproval.from_record(legacy, "a" * 64)
+        with self.assertRaisesRegex(CandidateError, "bindings_invalid"):
+            render_policy_candidate(b"{}", {**self.bindings, "schema_version": 1}, self.approval)
 
     def test_refuses_duplicate_approved_service_at_another_port(self):
         first, second = self.bindings["bindings"]

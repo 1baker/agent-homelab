@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -20,7 +22,7 @@ class BindingPlanError(ValueError):
 class ApprovedService:
     service: str
     paths: tuple[str, ...]
-    rules: tuple[str, ...] = ()
+    listener_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -34,19 +36,24 @@ class OptionAApproval:
     @classmethod
     def from_record(cls, record: dict, digest: str) -> OptionAApproval:
         try:
-            if set(record) != {"scope", "account", "services"} or record["scope"] != "option-a":
+            if (
+                set(record) != {"version", "scope", "account", "services"} or record["scope"] != "option-a"
+                or type(record["version"]) is not int or record["version"] != 2
+            ):
                 raise ValueError
             account, rows = record["account"], record["services"]
             if not _ACCOUNT.fullmatch(account) or not isinstance(rows, list) or len(rows) != 3:
                 raise ValueError
             if any(
-                not isinstance(row, dict) or set(row) != {"service", "paths", "rules"}
-                or not isinstance(row["paths"], list) or not isinstance(row["rules"], list)
+                not isinstance(row, dict) or set(row) != {"service", "paths", "listener_sha256"}
+                or not isinstance(row["paths"], list) or (
+                    row["listener_sha256"] is not None and not re.fullmatch(r"[a-f0-9]{64}", row["listener_sha256"])
+                )
                 for row in rows
             ):
                 raise ValueError
             services = tuple(
-                ApprovedService(row["service"], _paths(tuple(row["paths"])), _rules(row["rules"])) for row in rows
+                ApprovedService(row["service"], _paths(tuple(row["paths"])), row["listener_sha256"]) for row in rows
             )
             if len({item.service for item in services}) != 3 or any(
                 not re.fullmatch(r"[a-z0-9][a-z0-9-]*", item.service) for item in services
@@ -67,8 +74,8 @@ class OptionAApproval:
     def require(self, account: str, requested: Iterable[ApprovedService]) -> None:
         items = tuple(requested)
         self.require_selection(account, items)
-        rules = {scope.service: scope.rules for scope in self.services}
-        if any(rules[item.service] != item.rules for item in items):
+        pins = {scope.service: scope.listener_sha256 for scope in self.services}
+        if any(not item.listener_sha256 or pins[item.service] != item.listener_sha256 for item in items):
             raise BindingPlanError("effective_listener_scope_not_approved")
 
 
@@ -111,10 +118,10 @@ def _paths(values: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted(values))
 
 
-def _rules(values: list[str]) -> tuple[str, ...]:
-    if not values or any(not isinstance(rule, str) or not rule for rule in values) or len(set(values)) != len(values):
-        raise BindingPlanError("option_a_rules_invalid")
-    return tuple(sorted(values))
+def effective_listener_sha256(listener: dict) -> str:
+    """Hash the entire private listener, with stable object-key ordering."""
+    payload = json.dumps(listener, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def plan_tailnet_bindings(

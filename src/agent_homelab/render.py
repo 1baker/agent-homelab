@@ -13,12 +13,14 @@ import yaml
 
 from . import tunnel_edge
 from .model import Inventory, InventoryError, edge_mode, topology_for
+from .rendered_routing import RenderedRouting
 from .tailnet_binding_plan import (
     ApprovedService,
     BindingPlanError,
     ObservedIngress,
     OptionAApproval,
     TailnetBinding,
+    effective_listener_sha256,
     plan_tailnet_bindings,
 )
 from .tailscale_policy import PolicyError, _directory, _path
@@ -96,63 +98,82 @@ def render_inventory(
 
 
 def validate_tailnet_bindings(inventory: Inventory, approval: OptionAApproval | None) -> bytes | None:
-    """Render private planning evidence outside deployed node directories."""
+    """Render private, independently approved bindings outside the deployed node files."""
     plan = inventory.data.get("tailnet_binding_plan")
     if plan is None:
         return None
-    node = plan["node"]
-    if node not in inventory.nodes:
-        raise InventoryError("tailnet_node_unknown")
-    approved = tuple(ApprovedService(row["service"], tuple(row["paths"])) for row in plan["approved"])
-    if any(item.service not in inventory.services for item in approved):
-        raise InventoryError("approved_service_unknown")
     if approval is None:
         raise InventoryError("option_a_approval_required")
-    observations = tuple(
-        ObservedIngress(**{**row, "paths": tuple(row["paths"])}) for row in plan["observed"]
-    )
-    edge = inventory.nodes[node].get("edge", {})
-    declared_ports = {
-        entry["tailnet_https_port"] for entry in edge.get("entrypoints", {}).values() if "tailnet_https_port" in entry
-    }
-    tunnel = edge_mode(inventory.nodes[node]) == "tunnel"
-    static = tunnel_edge.static_config(inventory.nodes[node]) if tunnel else _static_traefik(inventory.nodes[node])
-    dynamic_renderer = tunnel_edge.dynamic_config if tunnel else _dynamic_for_node
-    dynamic = dynamic_renderer(inventory.data, node)
-    _check_safety(node, static, dynamic)
-    listeners = {int(entry["address"].removeprefix(":")): name for name, entry in static["entryPoints"].items()}
     try:
-        approval.require_selection(plan["account"], approved)
-        bindings = plan_tailnet_bindings(
-            approved, observations, node=node, address=plan["address"], port_range=tuple(plan["port_range"]),
-            occupied_ports=set(plan["occupied_ports"]) | {row["port"] for row in plan.get("occupied_port_owners", ())},
-            reserved_ports=declared_ports | listeners.keys(),
-        )
-        effective = [
-            _effective_listener(inventory, binding, listeners.get(binding.origin_port), dynamic, tunnel)
-            for binding in bindings
-        ]
+        approval.require_selection(plan["account"], (
+            ApprovedService(row["service"], tuple(row["paths"])) for row in plan["approved"]
+        ))
+        record = describe_tailnet_listeners(inventory)
         approval.require(plan["account"], (
-            ApprovedService(binding.service, binding.paths, tuple(sorted(row["routes"])))
-            for binding, row in zip(bindings, effective, strict=True)
+            ApprovedService(row["service"], tuple(row["paths"]), row["listener_sha256"]) for row in record["listeners"]
         ))
     except BindingPlanError as exc:
         raise InventoryError(str(exc)) from exc
-    record = {
-        "schema_version": 1,
-        "account": plan["account"],
-        "approval_sha256": approval.sha256,
-        "input_sha256": hashlib.sha256(
-            json.dumps({
-                "plan": plan, "declared_ports": sorted(declared_ports),
-                "entrypoints": static["entryPoints"], "listeners": effective,
-            }, sort_keys=True).encode()
-        ).hexdigest(),
-        "bindings": [
-            {**asdict(binding), "listener": listener} for binding, listener in zip(bindings, effective, strict=True)
-        ],
-    }
+    record["bindings"] = record.pop("listeners")
+    record["approval_sha256"] = approval.sha256
     return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+
+
+def describe_tailnet_listeners(inventory: Inventory) -> dict:
+    """Compile inspectable listener evidence, without admitting a binding or candidate."""
+    plan = inventory.data.get("tailnet_binding_plan")
+    if plan is None:
+        raise InventoryError("tailnet_binding_plan_required")
+    node_name = plan["node"]
+    node = inventory.nodes.get(node_name)
+    if node is None:
+        raise InventoryError("tailnet_node_unknown")
+    selected = tuple(ApprovedService(row["service"], tuple(row["paths"])) for row in plan["approved"])
+    if any(item.service not in inventory.services for item in selected):
+        raise InventoryError("approved_service_unknown")
+    observations = tuple(ObservedIngress(**{**row, "paths": tuple(row["paths"])}) for row in plan["observed"])
+    declared_ports = {
+        entry["tailnet_https_port"] for entry in node.get("edge", {}).get("entrypoints", {}).values()
+        if "tailnet_https_port" in entry
+    }
+    tunnel = edge_mode(node) == "tunnel"
+    static = tunnel_edge.static_config(node) if tunnel else _static_traefik(node)
+    compose = (
+        tunnel_edge.compose_document(node, TRAEFIK_IMAGE) if tunnel else _compose_for_node(inventory.data, node_name)
+    )
+    routing = RenderedRouting()
+    renderer = tunnel_edge.dynamic_config if tunnel else _dynamic_for_node
+    dynamic = renderer(inventory.data, node_name, routing)
+    _check_safety(node_name, static, dynamic)
+    entrypoints = {int(row["address"].removeprefix(":")): name for name, row in static["entryPoints"].items()}
+    try:
+        bindings = plan_tailnet_bindings(
+            selected, observations, node=node_name, address=plan["address"], port_range=tuple(plan["port_range"]),
+            occupied_ports=set(plan["occupied_ports"]) | {row["port"] for row in plan.get("occupied_port_owners", ())},
+            reserved_ports=declared_ports | entrypoints.keys(),
+        )
+        listeners = []
+        for binding in bindings:
+            entrypoint = entrypoints.get(binding.origin_port)
+            if entrypoint is None:
+                raise BindingPlanError("effective_listener_origin_unqualified")
+            listener = _effective_listener(
+                inventory, binding, entrypoint, dynamic["http"], routing, compose["services"]["traefik"],
+            )
+            listener["entrypoint_config"] = static["entryPoints"][entrypoint]
+            listeners.append({
+                **asdict(binding), "listener": listener, "listener_sha256": effective_listener_sha256(listener),
+            })
+    except BindingPlanError as exc:
+        raise InventoryError(str(exc)) from exc
+    return {
+        "schema_version": 2,
+        "account": plan["account"],
+        "input_sha256": hashlib.sha256(json.dumps({
+            "plan": plan, "declared_ports": sorted(declared_ports), "entrypoints": static["entryPoints"],
+        }, sort_keys=True).encode()).hexdigest(),
+        "listeners": listeners,
+    }
 
 
 _HOST_RULE = re.compile(r"Host\(`([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)`\)(?: && (.+))?")
@@ -160,35 +181,45 @@ _PATH_MATCH = re.compile(r"Path(?:Prefix)?\(`(/[^`]*)`\)")
 
 
 def _effective_listener(
-    inventory: Inventory, binding: TailnetBinding, entrypoint: str | None, dynamic: dict, tunnel: bool,
+    inventory: Inventory, binding: TailnetBinding, entrypoint: str,
+    http: dict, routing: RenderedRouting, proxy: dict,
 ) -> dict:
     service = inventory.services[binding.service]
     public = service.get("public", {})
-    if not entrypoint or not public.get("enabled") or public.get("edge_node") != binding.node:
+    if not public.get("enabled") or public.get("edge_node") != binding.node:
         raise BindingPlanError("effective_listener_origin_unqualified")
-    if tunnel:
-        entry = inventory.nodes[binding.node]["edge"]["entrypoints"][entrypoint]
-        if "tailnet_https_port" in entry:
+    node = inventory.nodes[binding.node]
+    if edge_mode(node) == "tunnel":
+        if "tailnet_https_port" in node["edge"]["entrypoints"][entrypoint]:
             raise BindingPlanError("incumbent_reuse_disallowed")
     elif topology_for(service) != "direct":
         raise BindingPlanError("effective_listener_routes_opaque")
 
-    # Compare the full listener with the same renderer run for this one service.
-    # An unrelated router (including infrastructure) has no ownership on a dedicated listener.
-    own_data = {**inventory.data, "services": {binding.service: service}}
-    renderer = tunnel_edge.dynamic_config if tunnel else _dynamic_for_node
-    own = renderer(own_data, binding.node)["http"]
-    http = dynamic["http"]
+    publications = proxy.get("ports", ())
+    # Both deployment renderers emit Compose short syntax with explicit container ports.
+    if proxy.get("network_mode") or any(
+        not isinstance(port, str) or re.fullmatch(r"(?:127\.0\.0\.1:)?[0-9]+:[0-9]+", port) is None
+        for port in publications
+    ):
+        raise BindingPlanError("effective_listener_publication_opaque")
+    origin_port = str(binding.origin_port)
+    on_origin = [port for port in publications if origin_port in port.rsplit(":", 2)[-2:]]
+    if on_origin != [f"127.0.0.1:{origin_port}:{origin_port}"]:
+        raise BindingPlanError("effective_listener_origin_not_loopback_only")
+
     routers = {name: row for name, row in http["routers"].items() if entrypoint in row.get("entryPoints", ())}
     if any(not row.get("entryPoints") for row in http["routers"].values()):
         raise BindingPlanError("effective_listener_routes_opaque")
-    own_routers = {name: row for name, row in own["routers"].items() if entrypoint in row.get("entryPoints", ())}
-    if f"{binding.service}-public" not in routers or routers != own_routers:
-        raise BindingPlanError("effective_listener_shared_or_unqualified")
+    if f"{binding.service}-public" not in routers or any(
+        routing.router_owners.get(name) != binding.service
+        or routing.backend_owners.get(row["service"]) != binding.service
+        for name, row in routers.items()
+    ):
+        raise BindingPlanError("effective_listener_router_owner_unqualified")
 
     routes = {}
     hosts, paths = set(), set()
-    for router in routers.values():
+    for name, router in routers.items():
         rule = router["rule"]
         host_rule = _HOST_RULE.fullmatch(rule)
         if host_rule is None:
@@ -208,17 +239,21 @@ def _effective_listener(
         backend = http["services"].get(router["service"])
         middleware = {name: http.get("middlewares", {}).get(name) for name in router.get("middlewares", ())}
         if (
-            rule in routes or not backend or backend != own["services"].get(router["service"])
-            or any(value is None or value != own.get("middlewares", {}).get(name)
-                   for name, value in middleware.items())
+            rule in routes or not backend or any(value is None for value in middleware.values())
         ):
             raise BindingPlanError("effective_listener_routes_opaque")
-        routes[rule] = {"router": router, "backend": backend, "middlewares": middleware}
+        routes[rule] = {
+            "name": name, "owner": binding.service, "router": router,
+            "backend": backend, "backend_owner": routing.backend_owners[router["service"]], "middlewares": middleware,
+        }
     if paths != set(binding.paths):
         raise BindingPlanError("effective_listener_paths_mismatch")
     return {
-        "node": binding.node, "origin_host": "127.0.0.1", "origin_port": binding.origin_port,
-        "entrypoint": entrypoint, "service": binding.service, "hosts": sorted(hosts), "routes": routes,
+        "node": binding.node, "entrypoint": entrypoint, "service": binding.service,
+        "origin": {"host": "127.0.0.1", "port": binding.origin_port, "publication": "loopback-only"},
+        "destination": {"address": binding.address, "port": binding.port, "protocol": binding.protocol,
+                        "publication": "tailnet"},
+        "hosts": sorted(hosts), "routes": routes,
     }
 
 
@@ -261,16 +296,16 @@ def _services_for_node(data: dict[str, Any], node_name: str) -> set[str]:
     return result
 
 
-def _dynamic_for_node(data: dict[str, Any], node_name: str) -> dict[str, Any]:
-    routers: dict[str, Any] = {
-        "agent-homelab-health": {
-            "rule": "Path(`/.well-known/agent-homelab/health`)",
-            "entryPoints": ["web"],
-            "service": "ping@internal",
-            "priority": 1000,
-        }
-    }
-    services: dict[str, Any] = {}
+def _dynamic_for_node(
+    data: dict[str, Any], node_name: str, routing: RenderedRouting | None = None,
+) -> dict[str, Any]:
+    routing = RenderedRouting() if routing is None else routing
+    routing.router("agent-homelab-health", {
+        "rule": "Path(`/.well-known/agent-homelab/health`)",
+        "entryPoints": ["web"],
+        "service": "ping@internal",
+        "priority": 1000,
+    })
     middlewares: dict[str, Any] = {}
 
     for name, service in sorted(data["services"].items()):
@@ -288,34 +323,34 @@ def _dynamic_for_node(data: dict[str, Any], node_name: str) -> dict[str, Any]:
                         "authResponseHeaders": definition.get("auth_response_headers", []),
                     }
                 }
-            services[f"{name}-upstream"] = _load_balancer(service["upstream"])
+            routing.backend(f"{name}-upstream", _load_balancer(service["upstream"]), name)
             if local.get("enabled"):
-                routers[f"{name}-local"] = {
+                routing.router(f"{name}-local", {
                     "rule": f"Host(`{local['hostname']}`)",
                     "entryPoints": ["web"],
                     "service": f"{name}-upstream",
-                }
+                }, name)
             if public.get("enabled"):
-                routers[f"{name}-origin"] = {
+                routing.router(f"{name}-origin", {
                     "rule": f"Host(`{public['hostname']}`)",
                     "entryPoints": ["web"],
                     "service": f"{name}-upstream",
-                }
-            _add_path_routes(routers, services, name, service, node_name)
+                }, name)
+            _add_path_routes(routing, name, service, node_name)
 
         if public.get("enabled") and public["edge_node"] == node_name:
             edge_service_name = f"{name}-edge"
             if topology_for(service) == "direct":
-                services[edge_service_name] = _load_balancer(service["upstream"])
+                routing.backend(edge_service_name, _load_balancer(service["upstream"]), name)
             else:
                 origin = data["nodes"][upstream_node]
                 ingress = origin.get("ingress", {})
                 scheme = ingress.get("scheme", "http")
                 port = ingress.get("port", 80)
                 address = origin["connect"]["address"]
-                services[edge_service_name] = {
+                routing.backend(edge_service_name, {
                     "loadBalancer": {"passHostHeader": True, "servers": [{"url": f"{scheme}://{address}:{port}"}]}
-                }
+                }, name)
             router: dict[str, Any] = {
                 "rule": f"Host(`{public['hostname']}`)",
                 "entryPoints": [public.get("entrypoint", "websecure")],
@@ -335,26 +370,26 @@ def _dynamic_for_node(data: dict[str, Any], node_name: str) -> dict[str, Any]:
                         "authResponseHeaders": ["Remote-User", "Remote-Groups", "Remote-Name", "Remote-Email"],
                     }
                 }
-            routers[f"{name}-public"] = router
+            routing.router(f"{name}-public", router, name)
 
     if _authelia_rules(data, node_name):
         domain = data["site"]["domain"]
-        routers["authelia"] = {
+        routing.router("authelia", {
             "rule": f"Host(`auth.{domain}`)",
             "entryPoints": ["websecure"],
             "service": "authelia",
             "tls": {"certResolver": data["site"].get("certificate_resolver", "letsencrypt")},
-        }
-        services["authelia"] = {"loadBalancer": {"servers": [{"url": "http://authelia:9091"}]}}
+        })
+        routing.backend("authelia", {"loadBalancer": {"servers": [{"url": "http://authelia:9091"}]}})
 
-    http: dict[str, Any] = {"routers": routers, "services": services}
+    http: dict[str, Any] = {"routers": routing.routers, "services": routing.backends}
     if middlewares:
         http["middlewares"] = middlewares
     return {"http": http}
 
 
 def _add_path_routes(
-    routers: dict[str, Any], services: dict[str, Any], name: str, service: dict[str, Any], node_name: str
+    routing: RenderedRouting, name: str, service: dict[str, Any], node_name: str,
 ) -> None:
     hosts: list[tuple[str, str]] = []
     if service.get("local", {}).get("enabled"):
@@ -365,7 +400,7 @@ def _add_path_routes(
         if route["upstream"]["node"] != node_name:
             continue
         service_key = f"{name}-{route['name']}-upstream"
-        services[service_key] = _load_balancer(route["upstream"])
+        routing.backend(service_key, _load_balancer(route["upstream"]), name)
         for host_kind, hostname in hosts:
             router: dict[str, Any] = {
                 "rule": f"Host(`{hostname}`) && PathPrefix(`{route['path_prefix']}`)",
@@ -375,7 +410,7 @@ def _add_path_routes(
             }
             if route.get("middlewares"):
                 router["middlewares"] = route["middlewares"]
-            routers[f"{name}-{route['name']}-{host_kind}"] = router
+            routing.router(f"{name}-{route['name']}-{host_kind}", router, name)
 
 
 def _load_balancer(upstream: dict[str, Any]) -> dict[str, Any]:
