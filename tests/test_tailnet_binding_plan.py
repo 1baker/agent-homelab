@@ -15,7 +15,12 @@ import yaml
 
 from agent_homelab.cli import main
 from agent_homelab.model import InventoryError, load_inventory
-from agent_homelab.render import _compose_for_node, describe_tailnet_listeners, render_inventory
+from agent_homelab.render import (
+    _compose_for_node,
+    _matches_rendered_socket,
+    describe_tailnet_listeners,
+    render_inventory,
+)
 from agent_homelab.tailnet_binding_plan import (
     ApprovedService,
     BindingPlanError,
@@ -285,11 +290,45 @@ class TailnetInventoryRenderTests(TestCase):
     def test_refuses_direct_declaration_of_a_generated_bridge_socket(self):
         browser = self.example["services"]["browser"]
         path = browser["path_routes"][0]["upstream"]
-        for host in ("198.51.100.1", "gateway.example.net"):
+        for host in ("198.51.100.1", "[::ffff:198.51.100.1]", "gateway.example.net"):
             with self.subTest(host=host):
                 path.update(host=host, port=19120)
                 path.pop("bridge", None)
                 self.assert_scope_refused("effective_listener_terminal_is_rendered_socket")
+
+    def test_canonical_socket_overlap_is_port_scoped(self):
+        cases = (
+            ("198.51.100.1", "::ffff:198.51.100.1"),
+            ("[::FFFF:c633:6401]", "198.51.100.1"),
+            ("[2001:0DB8:0000:0000:0000:0000:0000:0001]", "2001:db8::1"),
+            ("0.0.0.0", "2001:db8::1"),  # noqa: S104 - synthetic wildcard bind
+            ("[::]", "192.0.2.10"),
+            ("198.51.100.1", "::"),
+            ("[2001:db8::1]", "0.0.0.0"),  # noqa: S104 - synthetic wildcard endpoint
+        )
+        for socket, host in cases:
+            with self.subTest(socket=socket, host=host):
+                units = {"fixture.socket": f"[Socket]\nListenStream={socket}:19120\n"}
+                self.assertTrue(_matches_rendered_socket(host, 19120, units))
+                self.assertFalse(_matches_rendered_socket(host, 19121, units))
+        units = {"fixture.socket": "[Socket]\nListenStream=198.51.100.1:19120\n"}
+        self.assertFalse(_matches_rendered_socket("192.0.2.10", 19120, units))
+
+    def test_equivalent_gateway_addresses_keep_listener_digest(self):
+        with TemporaryDirectory() as scratch:
+            path = Path(scratch) / "inventory.yaml"
+            edge = self.example["nodes"]["edge"]["edge"]
+            for addresses in (
+                ("198.51.100.1", "[::FFFF:c633:6401]"),
+                ("2001:db8::1", "2001:0DB8:0000:0000:0000:0000:0000:0001"),
+            ):
+                with self.subTest(addresses=addresses):
+                    listeners = []
+                    for address in addresses:
+                        edge["docker_gateway"] = address
+                        path.write_text(yaml.safe_dump(self.example))
+                        listeners.append(describe_tailnet_listeners(load_inventory(path))["listeners"][0])
+                    self.assertEqual(listeners[0], listeners[1])
 
     def test_refuses_unqualified_external_relay_behind_bridge(self):
         bridge = self.example["services"]["browser"]["path_routes"][0]["upstream"]["bridge"]

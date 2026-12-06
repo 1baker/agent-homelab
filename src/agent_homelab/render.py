@@ -6,7 +6,6 @@ import os
 import re
 import shutil
 from dataclasses import asdict
-from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,7 +14,7 @@ import yaml
 
 from . import tunnel_edge
 from .model import Inventory, InventoryError, edge_mode, topology_for
-from .rendered_routing import RenderedRouting
+from .rendered_routing import RenderedRouting, canonical_host, canonical_ip, endpoint_authority
 from .tailnet_binding_plan import (
     ApprovedService,
     BindingPlanError,
@@ -281,7 +280,7 @@ def _backend_chain(
             raise BindingPlanError("effective_listener_bridge_owner_unqualified")
         hops.append({
             "kind": "socket-bridge", "node": upstream["node"], "owner": owner,
-            "listen_host": node["edge"]["docker_gateway"], "listen_port": bridge["port"],
+            "listen_host": canonical_host(node["edge"]["docker_gateway"]), "listen_port": bridge["port"],
             "unit_sha256": {name: hashlib.sha256(body.encode()).hexdigest() for name, body in pair.items()},
         })
     terminal_host, terminal_port = upstream["host"], upstream["port"]
@@ -294,7 +293,8 @@ def _backend_chain(
         raise BindingPlanError("effective_listener_terminal_is_rendered_socket")
     hops.append({
         "kind": "terminal", "owner": owner,
-        **{key: upstream[key] for key in ("node", "scheme", "host", "port", "port_source")},
+        "host": canonical_host(terminal_host), "port": terminal_port,
+        **{key: upstream[key] for key in ("node", "scheme", "port_source")},
     })
     return hops
 
@@ -311,12 +311,12 @@ def _matches_rendered_socket(host: str, port: int, bridges: dict[str, str]) -> b
             if listen_port != str(port):
                 continue
             try:
-                listen_ip = ip_address(listen_host.strip("[]"))
-                terminal_ip = ip_address(host)
+                listen_ip = canonical_ip(listen_host)
+                terminal_ip = canonical_ip(host)
             except ValueError:
                 # Without a literal address, a same-port name could alias the socket.
                 return True
-            if listen_ip.is_unspecified or terminal_ip == listen_ip:
+            if listen_ip.is_unspecified or terminal_ip.is_unspecified or terminal_ip == listen_ip:
                 return True
     return False
 
@@ -482,7 +482,7 @@ def _load_balancer(upstream: dict[str, Any]) -> dict[str, Any]:
     return {
         "loadBalancer": {
             "passHostHeader": True,
-            "servers": [{"url": f"{upstream['scheme']}://{upstream['host']}:{upstream['port']}"}],
+            "servers": [{"url": upstream["scheme"] + "://" + endpoint_authority(upstream["host"], upstream["port"])}],
         }
     }
 

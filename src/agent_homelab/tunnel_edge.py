@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .rendered_routing import RenderedRouting
+from .rendered_routing import RenderedRouting, endpoint_authority
 
 AUTHELIA_FORWARD_AUTH = "http://authelia:9091/api/authz/forward-auth"
 AUTH_RESPONSE_HEADERS = ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"]
@@ -104,15 +104,14 @@ def tailscale_serve(node: dict[str, Any]) -> str:
 
 def bridge_target(upstream: dict[str, Any]) -> str:
     """Loopback address systemd-socket-proxyd connects to (validation allows 127.0.0.1 and ::1)."""
-    host = upstream["host"]
-    return f"[{host}]:{upstream['port']}" if ":" in host else f"{host}:{upstream['port']}"
+    return endpoint_authority(upstream["host"], upstream["port"])
 
 
 def _upstream_url(upstream: dict[str, Any], edge: dict[str, Any]) -> str:
     bridge = upstream.get("bridge")
     if bridge:
-        return f"http://{edge['docker_gateway']}:{bridge['port']}"
-    return f"{upstream['scheme']}://{upstream['host']}:{upstream['port']}"
+        return "http://" + endpoint_authority(edge["docker_gateway"], bridge["port"])
+    return upstream["scheme"] + "://" + endpoint_authority(upstream["host"], upstream["port"])
 
 
 def _load_balancer(url: str) -> dict[str, Any]:
@@ -293,7 +292,7 @@ def bridge_unit_pair(upstream: dict[str, Any], edge: dict[str, Any]) -> dict[str
     """Render the socket and the proxy it activates from the same endpoint declaration."""
     bridge = upstream["bridge"]
     name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
-    listen = f"{edge['docker_gateway']}:{bridge['port']}"
+    listen = endpoint_authority(edge["docker_gateway"], bridge["port"])
     target = bridge_target(upstream)
     requires = bridge.get("requires_unit")
     unit_deps = f"Requires={requires}\nAfter={requires}\n" if requires else ""
