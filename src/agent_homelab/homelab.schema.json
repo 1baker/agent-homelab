@@ -247,6 +247,10 @@
           "properties": {
             "port": {"type": "integer", "minimum": 1, "maximum": 65535},
             "requires_unit": {"type": "string", "minLength": 1},
+            "terminal_backend": {
+              "type": "boolean",
+              "description": "For tailnet planning, the inventory custodian attests this proxy reaches the final service."
+            },
             "unit_name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"}
           }
         }

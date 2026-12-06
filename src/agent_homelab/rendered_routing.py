@@ -7,6 +7,7 @@ class RenderedRouting:
     def __init__(self) -> None:
         self.routers: dict[str, Any] = {}
         self.backends: dict[str, Any] = {}
+        self.backend_sources: dict[str, dict | None] = {}
         self.router_owners: dict[str, str | None] = {}
         self.backend_owners: dict[str, str | None] = {}
 
@@ -20,5 +21,10 @@ class RenderedRouting:
     def router(self, key: str, definition: dict, owner: str | None = None) -> None:
         self._register(self.routers, self.router_owners, key, definition, owner)
 
-    def backend(self, key: str, definition: dict, owner: str | None = None) -> None:
+    def backend(
+        self, key: str, definition: dict, owner: str | None = None, *, upstream: dict | None = None,
+    ) -> None:
+        if key in self.backend_sources and self.backend_sources[key] != upstream:
+            owner = None
         self._register(self.backends, self.backend_owners, key, definition, owner)
+        self.backend_sources[key] = upstream

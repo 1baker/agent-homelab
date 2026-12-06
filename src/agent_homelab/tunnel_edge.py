@@ -205,7 +205,8 @@ def dynamic_config(
             middlewares[key] = {"headers": options}
             return key
 
-        routing.backend(f"{name}-edge", _load_balancer(_upstream_url(service["upstream"], edge)), name)
+        upstream = service["upstream"]
+        routing.backend(f"{name}-edge", _load_balancer(_upstream_url(upstream, edge)), name, upstream=upstream)
         headers_name = headers_middleware(f"{name}-headers", public.get("headers"))
         # Aliases (e.g. a tailnet-only name) get their own routers and their own host pin.
         for host in [hostname, *public.get("aliases", [])]:
@@ -223,7 +224,8 @@ def dynamic_config(
             }, name)
             for index, route in enumerate(service.get("path_routes", [])):
                 key = f"{name}-{route['name']}"
-                routing.backend(f"{key}-edge", _load_balancer(_upstream_url(route["upstream"], edge)), name)
+                upstream = route["upstream"]
+                routing.backend(f"{key}-edge", _load_balancer(_upstream_url(upstream, edge)), name, upstream=upstream)
                 route_headers = headers_middleware(f"{key}-headers", route.get("headers"))
                 base = (
                     protected_chain(host, route_headers)
@@ -248,7 +250,8 @@ def dynamic_config(
             }
         mcp = public.get("oauth_mcp")
         if mcp:
-            routing.backend(f"{name}-mcp", _load_balancer(_upstream_url(mcp["upstream"], edge)), name)
+            upstream = mcp["upstream"]
+            routing.backend(f"{name}-mcp", _load_balancer(_upstream_url(upstream, edge)), name, upstream=upstream)
             metadata = " || ".join(f"Path(`{path}`)" for path in OAUTH_METADATA_PATHS)
             for host in [hostname, *public.get("aliases", [])]:
                 tag = suffix(host, hostname)
@@ -286,43 +289,57 @@ def cloudflared_ingress(data: dict[str, Any], node_name: str) -> dict[str, Any]:
     return {"ingress": [*rules, {"service": "http_status:404"}]}
 
 
-def bridge_units(data: dict[str, Any], node_name: str) -> dict[str, str]:
-    """systemd user socket/service pairs exposing host-loopback services on the Docker gateway."""
-    edge = data["nodes"][node_name]["edge"]
-    upstreams = []
-    for service in data["services"].values():
-        upstreams.append(service["upstream"])
-        upstreams += [route["upstream"] for route in service.get("path_routes", [])]
-        if service.get("public", {}).get("oauth_mcp"):
-            upstreams.append(service["public"]["oauth_mcp"]["upstream"])
-    units: dict[str, str] = {}
-    for upstream in upstreams:
-        bridge = upstream.get("bridge")
-        if not bridge or upstream["node"] != node_name:
-            continue
-        name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
-        requires = bridge.get("requires_unit")
-        unit_deps = f"Requires={requires}\nAfter={requires}\n" if requires else ""
-        units[f"{name}.socket"] = (
+def bridge_unit_pair(upstream: dict[str, Any], edge: dict[str, Any]) -> dict[str, str]:
+    """Render the socket and the proxy it activates from the same endpoint declaration."""
+    bridge = upstream["bridge"]
+    name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
+    listen = f"{edge['docker_gateway']}:{bridge['port']}"
+    target = bridge_target(upstream)
+    requires = bridge.get("requires_unit")
+    unit_deps = f"Requires={requires}\nAfter={requires}\n" if requires else ""
+    return {
+        f"{name}.socket": (
             "[Unit]\n"
-            f"Description=Agent Homelab bridge {edge['docker_gateway']}:{bridge['port']}"
-            f" -> {bridge_target(upstream)}\n\n"
+            f"Description=Agent Homelab bridge {listen} -> {target}\n\n"
             "[Socket]\n"
-            f"ListenStream={edge['docker_gateway']}:{bridge['port']}\n"
+            f"ListenStream={listen}\n"
             "# The Docker gateway address appears after boot; without FreeBind the socket fails permanently.\n"
             "FreeBind=yes\n"
             "NoDelay=true\n"
             f"Service={name}.service\n\n"
             "[Install]\nWantedBy=sockets.target\n"
-        )
-        units[f"{name}.service"] = (
+        ),
+        f"{name}.service": (
             "[Unit]\n"
-            f"Description=Agent Homelab bridge proxy to {bridge_target(upstream)}\n"
+            f"Description=Agent Homelab bridge proxy to {target}\n"
             f"{unit_deps}\n"
             "[Service]\n"
-            f"ExecStart=/usr/lib/systemd/systemd-socket-proxyd {bridge_target(upstream)}\n"
+            f"ExecStart=/usr/lib/systemd/systemd-socket-proxyd {target}\n"
             "NoNewPrivileges=yes\nPrivateTmp=yes\n"
-        )
+        ),
+    }
+
+
+def bridge_units(
+    data: dict[str, Any], node_name: str, *, owners: dict[str, str | None] | None = None,
+) -> dict[str, str]:
+    """systemd user socket/service pairs exposing host-loopback services on the Docker gateway."""
+    edge = data["nodes"][node_name]["edge"]
+    units: dict[str, str] = {}
+    for service_name, service in data["services"].items():
+        upstreams = [service["upstream"], *(route["upstream"] for route in service.get("path_routes", []))]
+        if service.get("public", {}).get("oauth_mcp"):
+            upstreams.append(service["public"]["oauth_mcp"]["upstream"])
+        for upstream in upstreams:
+            if not upstream.get("bridge") or upstream["node"] != node_name:
+                continue
+            for name, body in bridge_unit_pair(upstream, edge).items():
+                if owners is not None:
+                    if name in units and (owners[name] != service_name or units[name] != body):
+                        owners[name] = None
+                    else:
+                        owners[name] = service_name
+                units[name] = body
     return units
 
 

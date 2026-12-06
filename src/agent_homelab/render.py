@@ -145,6 +145,8 @@ def describe_tailnet_listeners(inventory: Inventory) -> dict:
     renderer = tunnel_edge.dynamic_config if tunnel else _dynamic_for_node
     dynamic = renderer(inventory.data, node_name, routing)
     _check_safety(node_name, static, dynamic)
+    bridge_owners: dict[str, str | None] = {}
+    bridges = tunnel_edge.bridge_units(inventory.data, node_name, owners=bridge_owners) if tunnel else {}
     entrypoints = {int(row["address"].removeprefix(":")): name for name, row in static["entryPoints"].items()}
     try:
         bindings = plan_tailnet_bindings(
@@ -159,6 +161,7 @@ def describe_tailnet_listeners(inventory: Inventory) -> dict:
                 raise BindingPlanError("effective_listener_origin_unqualified")
             listener = _effective_listener(
                 inventory, binding, entrypoint, dynamic["http"], routing, compose["services"]["traefik"],
+                bridges, bridge_owners,
             )
             listener["entrypoint_config"] = static["entryPoints"][entrypoint]
             listeners.append({
@@ -182,7 +185,7 @@ _PATH_MATCH = re.compile(r"Path(?:Prefix)?\(`(/[^`]*)`\)")
 
 def _effective_listener(
     inventory: Inventory, binding: TailnetBinding, entrypoint: str,
-    http: dict, routing: RenderedRouting, proxy: dict,
+    http: dict, routing: RenderedRouting, proxy: dict, bridges: dict[str, str], bridge_owners: dict[str, str | None],
 ) -> dict:
     service = inventory.services[binding.service]
     public = service.get("public", {})
@@ -236,15 +239,19 @@ def _effective_listener(
             if any(match is None for match in matches):
                 raise BindingPlanError("effective_listener_routes_opaque")
             paths.update(match[1] for match in matches if match is not None)
-        backend = http["services"].get(router["service"])
+        backend_name = router["service"]
+        backend = http["services"].get(backend_name)
+        upstream = routing.backend_sources.get(backend_name)
         middleware = {name: http.get("middlewares", {}).get(name) for name in router.get("middlewares", ())}
         if (
-            rule in routes or not backend or any(value is None for value in middleware.values())
+            rule in routes or not backend or not upstream or upstream["node"] != binding.node
+            or any(value is None for value in middleware.values())
         ):
             raise BindingPlanError("effective_listener_routes_opaque")
         routes[rule] = {
-            "name": name, "owner": binding.service, "router": router,
-            "backend": backend, "backend_owner": routing.backend_owners[router["service"]], "middlewares": middleware,
+            "name": name, "owner": binding.service, "router": router, "backend": backend,
+            "backend_owner": routing.backend_owners[backend_name], "middlewares": middleware,
+            "backend_chain": _backend_chain(upstream, node, binding.service, bridges, bridge_owners),
         }
     if paths != set(binding.paths):
         raise BindingPlanError("effective_listener_paths_mismatch")
@@ -255,6 +262,30 @@ def _effective_listener(
                         "publication": "tailnet"},
         "hosts": sorted(hosts), "routes": routes,
     }
+
+
+def _backend_chain(
+    upstream: dict, node: dict, owner: str, bridges: dict[str, str], bridge_owners: dict[str, str | None],
+) -> list[dict]:
+    hops: list[dict] = []
+    bridge = upstream.get("bridge")
+    if bridge:
+        # A separately managed relay can change behind the bridge without changing its listen socket.
+        if bridge.get("terminal_backend") is not True or bridge.get("requires_unit"):
+            raise BindingPlanError("effective_listener_terminal_backend_unqualified")
+        pair = tunnel_edge.bridge_unit_pair(upstream, node["edge"])
+        if any(bridges.get(name) != body or bridge_owners.get(name) != owner for name, body in pair.items()):
+            raise BindingPlanError("effective_listener_bridge_owner_unqualified")
+        hops.append({
+            "kind": "socket-bridge", "node": upstream["node"], "owner": owner,
+            "listen_host": node["edge"]["docker_gateway"], "listen_port": bridge["port"],
+            "unit_sha256": {name: hashlib.sha256(body.encode()).hexdigest() for name, body in pair.items()},
+        })
+    hops.append({
+        "kind": "terminal", "owner": owner,
+        **{key: upstream[key] for key in ("node", "scheme", "host", "port", "port_source")},
+    })
+    return hops
 
 
 def _check_safety(node_name: str, static: dict[str, Any], dynamic: dict[str, Any]) -> None:
@@ -341,7 +372,8 @@ def _dynamic_for_node(
         if public.get("enabled") and public["edge_node"] == node_name:
             edge_service_name = f"{name}-edge"
             if topology_for(service) == "direct":
-                routing.backend(edge_service_name, _load_balancer(service["upstream"]), name)
+                upstream = service["upstream"]
+                routing.backend(edge_service_name, _load_balancer(upstream), name, upstream=upstream)
             else:
                 origin = data["nodes"][upstream_node]
                 ingress = origin.get("ingress", {})

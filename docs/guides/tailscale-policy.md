@@ -116,6 +116,14 @@ hostless health route; keep any operational health probe on a separate
 entrypoint. Inventories without the optional planning block keep their existing
 render and publication behavior.
 
+For a generated socket bridge, the inventory custodian sets
+`bridge.terminal_backend: true` only after qualifying the declared upstream as
+the final service. The listener record pins the generated socket and proxy
+unit digests and the terminal address and port. An unresolved external relay,
+a bridge with an external `requires_unit`, or ambiguous bridge ownership holds
+admission. This optional inventory field leaves ordinary node rendering
+unchanged. Review a fresh listener digest for existing draft approvals.
+
 Generate a private review record before signing off on any listener. Put the
 output in an existing owner-only directory outside Git.
 

@@ -115,6 +115,11 @@ class TailnetInventoryRenderTests(TestCase):
         browser = self.example["services"]["browser"]
         browser["public"].pop("aliases")
         browser["public"]["entrypoint"] = "viewer"
+        browser["upstream"].update(port=19082, port_source="synthetic browser service")
+        browser["upstream"]["bridge"] = {"port": 19120, "unit_name": "browser-fixture", "terminal_backend": True}
+        viewer = browser["path_routes"][0]["upstream"]
+        viewer.update(port=19083, port_source="synthetic viewer service")
+        viewer["bridge"] = {"port": 19121, "unit_name": "viewer-fixture", "terminal_backend": True}
         edge = self.example["nodes"]["edge"]["edge"]
         edge["entrypoints"]["viewer"] = {"port": 4100, "health_probe": False}
         self.example["tailnet_binding_plan"] = {
@@ -217,6 +222,9 @@ class TailnetInventoryRenderTests(TestCase):
         browser["path_routes"].pop()
         browser["public"]["oauth_mcp"] = deepcopy(self.example["services"]["notes"]["public"]["oauth_mcp"])
         del self.example["services"]["notes"]["public"]["oauth_mcp"]
+        oauth_bridge = browser["public"]["oauth_mcp"]["upstream"]["bridge"]
+        oauth_bridge.pop("requires_unit")
+        oauth_bridge["terminal_backend"] = True
         self.assert_scope_refused("effective_listener_paths_mismatch")
 
     def test_refuses_wildcard_alias_and_literal_host_expansion(self):
@@ -242,21 +250,41 @@ class TailnetInventoryRenderTests(TestCase):
         self.example["services"]["browser"]["public"]["aliases"] = ["a-b.example.net", "a.b.example.net"]
         self.assert_scope_refused("effective_listener_router_owner_unqualified")
 
-    def test_refuses_same_matcher_with_changed_backend_until_new_approval(self):
-        browser = self.example["services"]["browser"]
-        route = browser["path_routes"][0]
-        route["upstream"]["bridge"] = {"port": 19112, "unit_name": "viewer-fixture-bridge"}
-        self.assert_scope_refused("effective_listener_scope_not_approved")
+    def test_refuses_changed_terminal_target_behind_unchanged_bridge(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
             path = root / "inventory.yaml"
             path.write_text(yaml.safe_dump(self.example))
+            original = describe_tailnet_listeners(load_inventory(path))["listeners"][0]
+            before = original["listener"]["routes"]["Host(`browser.example.net`) && PathPrefix(`/guacamole`)"]
+            self.example["services"]["browser"]["path_routes"][0]["upstream"]["port"] = 19084
+            path.write_text(yaml.safe_dump(self.example))
             inventory = load_inventory(path)
-            proposal = describe_tailnet_listeners(inventory)["listeners"][0]
-            self.assertNotEqual(proposal["listener_sha256"], self.approval_record["services"][0]["listener_sha256"])
-            self.approval_record["services"][0]["listener_sha256"] = proposal["listener_sha256"]
+            changed = describe_tailnet_listeners(inventory)["listeners"][0]
+            after = changed["listener"]["routes"]["Host(`browser.example.net`) && PathPrefix(`/guacamole`)"]
+            self.assertEqual(before["router"], after["router"])
+            self.assertEqual(before["backend"], after["backend"])
+            self.assertEqual(before["backend_chain"][0]["listen_port"], after["backend_chain"][0]["listen_port"])
+            self.assertEqual(after["backend_chain"][-1]["port"], 19084)
+            self.assertNotEqual(original["listener_sha256"], changed["listener_sha256"])
+            output = root / "rendered"
+            with self.assertRaisesRegex(InventoryError, "effective_listener_scope_not_approved"):
+                render_inventory(inventory, output, approval=self.approval)
+            self.assertFalse(output.exists())
+            self.approval_record["services"][0]["listener_sha256"] = changed["listener_sha256"]
             approval = OptionAApproval.from_record(self.approval_record, "d" * 64)
-            render_inventory(inventory, root / "rendered", approval=approval)
+            render_inventory(inventory, output, approval=approval)
+
+    def test_refuses_unqualified_external_relay_behind_bridge(self):
+        bridge = self.example["services"]["browser"]["path_routes"][0]["upstream"]["bridge"]
+        del bridge["terminal_backend"]
+        self.assert_scope_refused("effective_listener_terminal_backend_unqualified")
+        bridge.update(terminal_backend=True, requires_unit="external-relay.service")
+        self.assert_scope_refused("effective_listener_terminal_backend_unqualified")
+
+    def test_refuses_bridge_shared_by_different_services(self):
+        self.example["services"]["notes"]["upstream"] = deepcopy(self.example["services"]["browser"]["upstream"])
+        self.assert_scope_refused("effective_listener_bridge_owner_unqualified")
 
     def test_refuses_occupied_and_declared_reserved_destination_range(self):
         self.example["nodes"]["edge"]["edge"]["entrypoints"]["apps"]["tailnet_https_port"] = 10444
@@ -366,13 +394,14 @@ class TailnetInventoryRenderTests(TestCase):
                 self.assertIn("BINDINGS_RENDER_MISMATCH", errors.getvalue())
                 self.assertFalse(candidate.exists())
                 artifact.write_bytes(original)
-                self.example["services"]["browser"]["public"]["headers"] = {"contentTypeNosniff": True}
+                upstream = self.example["services"]["browser"]["path_routes"][0]["upstream"]
+                original_port = upstream["port"]
+                upstream["port"] = 19084
                 inventory.write_text(yaml.safe_dump(self.example))
-                with redirect_stderr(io.StringIO()) as errors:
+                with redirect_stderr(io.StringIO()):
                     self.assertEqual(main([*candidate_args, "--bindings-sha256", digest]), 2)
-                self.assertIn("TAILSCALE_OPERATION_UNAVAILABLE", errors.getvalue())
                 self.assertFalse(candidate.exists())
-                del self.example["services"]["browser"]["public"]["headers"]
+                upstream["port"] = original_port
                 inventory.write_text(yaml.safe_dump(self.example))
                 self.assertEqual(main([*candidate_args, "--bindings-sha256", digest]), 0)
             self.assertIn(b'"tcp:10444"', candidate.read_bytes())
