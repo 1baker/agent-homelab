@@ -155,3 +155,25 @@ Error output is sanitized, not a dump of provider responses or credential files.
 Sources: [OAuth clients](https://tailscale.com/docs/features/oauth-clients),
 [scope dependencies](https://tailscale.com/docs/reference/trust-credentials), and
 [official raw-policy client](https://github.com/tailscale/tailscale-client-go-v2/blob/main/policyfile.go).
+
+## Dedicated two-Service release
+
+`agent-homelab service-release render` reads a private JSON bundle with the
+ordinary inventory under `inventory` and the two Service route schedules under
+`tailnet_services`. It also takes a private baseline with the target namespace
+identity, Windows and Tailscale state, and independently qualified incumbent
+evidence. Keep input files at mode 0600 in a mode 0700 directory outside Git.
+Pass a separate, empty private output directory for each render or plan.
+
+`service-release plan` re-renders the candidate and verifies the exact approval
+file digest. Its protected plan binds the independent incumbent evidence and
+dedicated Service generation. The artifact contains a standalone Traefik
+configuration, only the two loopback-published Service listeners, and a
+container-loopback API entrypoint for qualified readback.
+
+The `deploy`, `rollback` and `recover` steps require a target-side exclusive
+authority. The shipped CLI refuses effect commands until a qualified authority
+is wired explicitly. The Source tests supply fake agents and disposable
+directories. A separate live-edge approval and qualification are required for
+starting the dedicated Traefik instance or changing Windows Serve or tailnet
+policy.

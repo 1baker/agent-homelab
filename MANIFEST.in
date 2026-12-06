@@ -10,3 +10,5 @@ recursive-include templates *
 recursive-include tests *.py *.yaml
 recursive-exclude * __pycache__
 recursive-exclude * *.py[cod]
+
+include src/agent_homelab/service.schema.json

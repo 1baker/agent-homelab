@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from . import __version__, tailscale_policy
+from . import __version__, service_cli, tailscale_policy
 from .bootstrap import bootstrap_node, create_recovery_bundle
 from .deploy import apply_plan, build_plan, format_plan
 from .migrations import migrate_payload
@@ -103,6 +103,7 @@ def parser() -> argparse.ArgumentParser:
     recipe_show.add_argument("name")
 
     tailscale_policy.add_parser(sub)
+    service_cli.add_parser(sub)
 
     return root
 
@@ -115,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.command == "tailscale-policy":
         return tailscale_policy.run(args)
+    if args.command == "service-release":
+        return service_cli.run(args)
     try:
         if args.command == "init":
             return _init(args)

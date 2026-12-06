@@ -48,7 +48,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-agent_homelab = ["homelab.schema.json"]
+agent_homelab = ["homelab.schema.json", "service.schema.json"]
 
 [tool.setuptools.data-files]
 "share/agent-homelab/recipes/services" = ["recipes/services/catalog.yaml"]

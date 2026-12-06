@@ -1,0 +1,750 @@
+import fcntl
+import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import replace
+from ipaddress import ip_network
+from pathlib import Path
+
+import pytest
+import yaml
+
+from agent_homelab import service_cli, tunnel_edge
+from agent_homelab.cli import main
+from agent_homelab.model import load_inventory
+from agent_homelab.render import render_inventory, tree_digest
+from agent_homelab.service_namespace import namespace_binding
+from agent_homelab.service_release import (
+    AuthorityProof,
+    Observation,
+    ServiceAcceptanceError,
+    WriteProof,
+    _digest,
+    apply_next,
+    finish_withdrawal,
+    inspect_services,
+    prepare_services,
+    recover_receipts,
+    rollback_next,
+)
+from agent_homelab.tailscale_policy import PolicyError, _json, _sha
+
+APPS = ("screenshot-to-code", "ollama")
+DEVICE = "device-phone"
+NODE = "node-windows"
+FAKE_DNS_SUFFIX = "example" + ".ts.net"
+ACCOUNT = "operator@example.invalid"
+POLICY = '{\n // incumbent access\n "grants": [{"src":["*"],"dst":["192.0.2.50"],"ip":["tcp:443"]}],\n}\n'
+
+
+def save_inventory(tmp_path, example):
+    path = tmp_path / "inventory.yaml"
+    path.write_text(yaml.safe_dump(example))
+    return load_inventory(path)
+
+
+def bundle(example):
+    return {"inventory": {key: val for key, val in example.items() if key != "tailnet_services"},
+            "tailnet_services": example["tailnet_services"]}
+
+
+@pytest.fixture
+def example(monkeypatch):
+    monkeypatch.setattr("agent_homelab.service_release._TAILNET_NETWORKS", (ip_network("192.0.2.0/24"),))
+    data = yaml.safe_load((Path(__file__).parent / "fixtures" / "tunnel.yaml").read_text())
+    data["nodes"]["edge"]["deploy"] = {"root": "/var/lib/agent-homelab/deploy", "mode": "local"}
+    data["tailnet_services"] = {"node": "edge"}
+    for i, name in enumerate(APPS):
+        data["services"][name] = {
+            "upstream": {"node": "edge", "scheme": "http", "host": "127.0.0.1",
+                         "port": 9200 + i, "port_source": "synthetic application", "bridge": {
+                             "port": 9300 + i, "unit_name": f"agent-homelab-private-services-{name}-edge",
+                         }},
+            "public": {"enabled": False, "auth": {"provider": "authelia", "policy": "two_factor"}},
+        }
+        data["tailnet_services"][name] = {
+            "hostname": f"{name}.{FAKE_DNS_SUFFIX}", "port": 9100 + i,
+            "routes": [
+                {"path": "/generate-code" if i == 0 else "/api/generate", "match": "exact",
+                 "method": "GET" if i == 0 else "POST", "target": "root", "priority": 10, "websocket": i == 0},
+            ],
+        }
+    data["tailnet_services"]["screenshot-to-code"]["routes"].append(
+        {"path": "/assets", "match": "subtree", "method": "GET", "target": "root", "priority": 20, "websocket": False},
+    )
+    return data
+
+
+@pytest.fixture
+def saved(example, tmp_path):
+    old = deepcopy(example)
+    del old["tailnet_services"]
+    for app in APPS:
+        del old["services"][app]["upstream"]["bridge"]
+    inventory = save_inventory(tmp_path, old)
+    old_render = tmp_path / "incumbent"
+    render_inventory(inventory, old_render)
+    old_runtime = tunnel_edge.dynamic_config(old, "edge")
+    for router in old_runtime["http"]["routers"].values():
+        router["status"] = "enabled"
+    service_parent = tmp_path / "service"
+    service_parent.mkdir(mode=0o700)
+    (service_parent / "release.lock").touch(mode=0o600)
+    incumbent = old_render / "nodes" / "edge"
+    ancestry = [{"device": item.stat().st_dev, "inode": item.stat().st_ino} for item in (*incumbent.parents, incumbent)]
+    return {
+        "tailnet": "tailnet-owner",
+        "readback": {"generation": "generation-0", "policy_etag": '"policy-0"', "instance": "traefik-0",
+                     "tree_generation": None},
+        "policy": POLICY,
+        "windows": {
+            "node": {"id": NODE, "tags": ["tag:incumbent"], "version": "1.94.0", "https_dns": True},
+            "node_handlers": {"Web": {"download.example.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:9080"}}}}},
+            "services": {},
+        },
+        "control": {
+            "services": {
+                f"svc:{app}": {"hostname": f"{app}.{FAKE_DNS_SUFFIX}", "endpoints": ["tcp:443"], "hosts": {},
+                               "addresses": [f"192.0.2.{20 + i}"], "tags": [f"tag:{app}"], "funnel": False}
+                for i, app in enumerate(APPS)
+            },
+        },
+        "devices": {
+            DEVICE: {"account": ACCOUNT, "eligible": True, "addresses": ["192.0.2.11"]},
+            "device-other": {"account": ACCOUNT, "eligible": True, "addresses": ["192.0.2.12"]},
+        },
+        "traefik": {"installed_sha256": None, "runtime": None},
+        "namespace": namespace_binding(str(service_parent), "target-fixture"),
+        "incumbent": {"root": str(incumbent), "ancestry": ancestry, "installed_sha256": tree_digest(incumbent),
+                      "runtime_sha256": _digest(old_runtime), "dependencies_sha256": "e" * 64,
+                      "witness": "incumbent-fixture"},
+    }
+
+
+def approved(inv, saved, tmp_path):
+    evidence = inspect_services(inv, saved, tmp_path / "reviewed-render")
+    return {"account": ACCOUNT, "devices": [DEVICE], "actor": "release-actor", "authority_sha256": "a" * 64,
+            "evidence_sha256": _digest(evidence), "baseline_sha256": _digest(saved)}
+
+
+def prepare(tmp_path, example, saved):
+    inv = bundle(example)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    approval = approved(inv, saved, tmp_path)
+    return prepare_services(inv, saved, approval, rendered_dir=state / "render", state_dir=state)
+
+
+class FakeAuthority:
+    """In-memory exclusive compare-and-replace, including the full state and fence."""
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.observation = Observation(deepcopy(plan["baseline"]), **plan["readback"])
+        self.fence = AuthorityProof(
+            _digest(plan["binding"]), plan["binding"]["authority_sha256"], "lease-1",
+            frozenset({"admin_roles", "console", "api_oauth", "automation", "delegation", "auto_approval"}), True,
+        )
+        self.effects = []
+        self.closed = False
+        self.drift_in_grant_write = False
+        self.windows_fail = False
+        self.failed_route_case = None
+        self.access_fail = False
+        self.drift_after = None
+        self.proof_fail = None
+        self.confirmed_writes = 0
+        self.observed = 900
+        self.now = 1000
+        self.incumbent = deepcopy(plan["baseline"]["incumbent"])
+        self.host = "target-fixture"
+        self.during_read = None
+
+    @contextmanager
+    def exclusive(self, binding):
+        assert binding == self.plan["binding"]
+        if self.closed:
+            raise PolicyError("FAKE_AUTHORITY_CLOSED")
+        yield self
+
+    def proof(self):
+        return self.fence
+
+    def target_host(self):
+        return self.host
+
+    def incumbent_witness(self):
+        return self.incumbent, self.observed
+
+    def clock_seconds(self):
+        return self.now
+
+    def read(self):
+        if self.during_read is not None:
+            self.during_read()
+        return deepcopy(self.observation)
+
+    def windows_routes(self, observation):
+        if self.windows_fail:
+            return {}
+        evidence = {}
+        for name, route in self.plan["evidence"]["routes"].items():
+            observations = {}
+            for key, row in route["routes"].items():
+                refusals = dict.fromkeys((
+                    "wrong_service_hostname", "wrong_proxy_authority", "unknown_method", "unknown_path",
+                    "wrong_rewrite", "sibling_hostname", "retained_hostname",
+                ), "denied")
+                if self.failed_route_case == ("missing", name):
+                    del refusals["wrong_proxy_authority"]
+                elif self.failed_route_case and self.failed_route_case[1] == name:
+                    refusals[self.failed_route_case[0]] = "allowed"
+                observations[key] = {"route_sha256": _digest(row), "observed_proxy_authority": route["hostname"],
+                                     "authenticated_flow": "allowed", "refusals": refusals}
+            evidence[name] = {"hostname": route["hostname"], "origin": route["origin"],
+                              "instance": observation.instance, "routes": observations}
+        return evidence
+
+    def access_readback(self, observation):
+        allowed = self.plan["devices"] if observation.state["policy"] != POLICY else []
+        return {"allowed_devices_by_service": {sid: allowed for sid in self.plan["binding"]["services"]},
+                "denied_other_devices": True, "denied_extra_ports": True, "denied_lan_bastion": True,
+                "funnel_off": True, "propagated": not self.access_fail}
+
+    def replace(self, action, before, desired, *, operation_id, fence, namespace, artifact, restore_generation):
+        if self.drift_in_grant_write and action == "grants":
+            # The policy ETag and generation are unchanged. Inject a second host
+            # after the caller's final good read, at the fake effect boundary.
+            self.observation.state["control"]["services"]["svc:ollama"]["hosts"]["other-host"] = "serving"
+        if self.observation != before or fence != self.fence:
+            raise PolicyError("FAKE_CONDITIONAL_WRITE_REFUSED")
+        self._assert_locked()
+        tree = before.tree_generation
+        if action == "recreate":
+            tree = namespace.stage(operation_id, artifact)
+            namespace.activate(tree, operation_id, expected=before.tree_generation)
+        elif action == "undo-recreate":
+            tree = restore_generation
+            namespace.activate(tree, operation_id, expected=before.tree_generation)
+        if action.endswith("recreate"):
+            self.during_read = self._assert_locked
+        self.effects.append(action)
+        self.confirmed_writes += 1
+        n = self.confirmed_writes
+        version = before.policy_etag if before.state["policy"] == desired["policy"] else f'"policy-{n}"'
+        instance = f"traefik-{n}" if action.endswith("recreate") else before.instance
+        self.observation = Observation(deepcopy(desired), f"generation-{n}", version, instance, tree)
+        if action == self.drift_after:
+            self.observation.state["windows"]["node_handlers"] = {}
+        prior = before.generation if action != self.proof_fail else "incorrect-preimage"
+        return WriteProof(operation_id, prior, self.observation.generation, version)
+
+    def _assert_locked(self):
+        lock = Path(self.plan["baseline"]["namespace"]["parent"]) / "release.lock"
+        with lock.open("rb") as stream, pytest.raises(BlockingIOError):
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def finish_withdrawal(self, observation, fence):
+        assert self.observation == observation and fence == self.fence
+        assert observation.state["policy"] == POLICY
+        self.closed = True
+
+
+@pytest.fixture
+def transaction(tmp_path, example, saved):
+    plan = prepare(tmp_path, example, saved)
+    return plan, FakeAuthority(plan), _digest(plan)
+
+
+def advance(plan, authority, digest, count):
+    receipts = []
+    for _ in range(count):
+        receipts.append(apply_next(plan, authority, receipts, approved_sha256=digest))
+    return receipts
+
+
+def test_dedicated_render_only_has_approved_routers_and_private_management(example, saved, tmp_path):
+    plan = prepare(tmp_path, example, saved)
+    runtime = plan["stages"][0]["state"]["traefik"]["runtime"]
+    routers = runtime["http"]["routers"]
+    assert set(runtime["entrypoints"]) == {"service-screenshot-to-code", "service-ollama", "service-management"}
+    assert routers["service-api"]["entryPoints"] == ["service-management"]
+    assert set(routers) == {"service-api", "service-ollama-10", "service-screenshot-to-code-10",
+                            "service-screenshot-to-code-20"}
+    for index, app in enumerate(APPS):
+        port = 9100 + index
+        assert runtime["publications"][f"service-{app}"] == f"127.0.0.1:{port}:{port}"
+        assert plan["evidence"]["routes"][app]["origin"] == f"http://127.0.0.1:{port}"
+    compose = yaml.safe_load(plan["artifact"]["compose.yaml"])
+    assert compose["name"] == "agent-homelab-private-services"
+    assert compose["services"]["traefik"]["ports"] == list(runtime["publications"].values())
+    ws = routers["service-screenshot-to-code-10"]["rule"]
+    assert f'Header(`Origin`, `https://screenshot-to-code.{FAKE_DNS_SUFFIX}`)' in ws
+    assert 'Path(`/generate-code`)' in ws and '(?i)^websocket$' in ws
+    assert 'PathPrefix(`/assets/`)' in routers["service-screenshot-to-code-20"]["rule"]
+    assert '"src":["192.0.2.11/32"],"dst":["svc:ollama","svc:screenshot-to-code"],"ip":["tcp:443"]' in (
+        plan["stages"][-1]["state"]["policy"]
+    )
+    assert plan["stages"][-1]["state"]["windows"]["node_handlers"] == saved["windows"]["node_handlers"]
+    assert tree_digest(Path(saved["incumbent"]["root"])) == saved["incumbent"]["installed_sha256"]
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate_port", "opaque", "unsafe_path", "browser"])
+def test_schema_and_semantics_refuse_extra_or_unsafe_bindings(example, saved, tmp_path, change):
+    spec = example["tailnet_services"]
+    if change == "missing":
+        del spec["ollama"]
+    elif change == "duplicate_port":
+        spec["ollama"]["port"] = spec["screenshot-to-code"]["port"]
+    elif change == "opaque":
+        example["services"]["ollama"]["upstream"]["bridge"]["requires_unit"] = "unknown.service"
+    elif change == "unsafe_path":
+        spec["ollama"]["routes"][0]["path"] = "/api/../admin"
+    else:
+        spec["browser"] = deepcopy(spec["ollama"])
+    with pytest.raises(PolicyError):
+        inspect_services(bundle(example), saved, tmp_path / "unqualified")
+    assert not (tmp_path / "unqualified").exists()
+
+
+@pytest.mark.parametrize("change", ["wrong_host", "occupied_service", "no_tag", "old_client",
+                                    "auto_service", "auto_tag", "auto_global", "broad", "funnel"])
+def test_prepare_holds_on_unqualified_baseline(example, saved, tmp_path, change):
+    if change == "wrong_host":
+        saved["control"]["services"]["svc:ollama"]["hostname"] = f"other.{FAKE_DNS_SUFFIX}"
+    elif change == "occupied_service":
+        saved["control"]["services"]["svc:ollama"]["hosts"] = {NODE: "serving"}
+    elif change == "no_tag":
+        saved["windows"]["node"]["tags"] = []
+    elif change == "old_client":
+        saved["windows"]["node"]["version"] = "1.84.0"
+    elif change.startswith("auto_"):
+        selector = {"auto_service": "svc:ollama", "auto_tag": "tag:ollama", "auto_global": "autogroup:tagged"}[change]
+        saved["policy"] = json.dumps({"autoApprovers": {"services": {selector: ["tag:incumbent"]}}})
+    elif change == "broad":
+        saved["policy"] = json.dumps({"acls": [{"action": "accept", "src": ["*"], "dst": ["*:443"]}]})
+    else:
+        saved["policy"] = json.dumps({"nodeAttrs": [{"target": ["tag:incumbent"], "attr": ["funnel"]}]})
+    with pytest.raises(PolicyError):
+        prepare(tmp_path, example, saved)
+
+
+def test_offline_cli_renders_and_freezes_approved_plan(example, saved, tmp_path, monkeypatch):
+    from agent_homelab import tailscale_policy
+    monkeypatch.setattr(tailscale_policy, "PolicyClient", lambda *_: pytest.fail("live client constructed"))
+    bundle_file, baseline_file, approval_file = [tmp_path / name for name in
+                                                  ("bundle.json", "baseline.json", "approval.json")]
+    for path in (bundle_file, baseline_file, approval_file):
+        path.touch(mode=0o600)
+    bundle_file.write_bytes(_json(bundle(example)))
+    baseline_file.write_bytes(_json(saved))
+    for kind in ("inspect", "prepare"):
+        (tmp_path / kind).mkdir(mode=0o700)
+    args = ["--bundle", str(bundle_file), "--baseline", str(baseline_file)]
+    assert main(["service-release", "render", *args, "--output-dir", str(tmp_path / "inspect")]) == 0
+    evidence = (tmp_path / "inspect" / "evidence.json").read_bytes()
+    approval_file.write_bytes(_json({
+        "account": ACCOUNT, "devices": [DEVICE], "actor": "release-actor", "authority_sha256": "a" * 64,
+        "evidence_sha256": _sha(evidence), "baseline_sha256": _digest(saved),
+    }))
+    assert main(["service-release", "plan", *args, "--approval", str(approval_file),
+                 "--approval-sha256", _sha(approval_file.read_bytes()), "--output-dir", str(tmp_path / "prepare")]) == 0
+    assert (tmp_path / "prepare" / "plan.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_second_serving_host_after_good_read_never_writes_grants(transaction):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1)
+    baseline_version = authority.observation.policy_etag
+    authority.drift_in_grant_write = True
+    with pytest.raises(PolicyError, match="SERVICE_WRITE_UNCERTAIN"):
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    assert authority.observation.policy_etag == baseline_version
+    assert authority.observation.state["policy"] == POLICY
+    assert "grants" not in authority.effects
+    with pytest.raises(PolicyError, match="SERVICE_UNCERTAIN_APPLY_HELD"):
+        rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+    with pytest.raises(PolicyError, match="SERVICE_ATTEMPT_HELD"):
+        recover_receipts(plan, authority, approved_sha256=digest)
+    assert not authority.closed
+
+
+@pytest.mark.parametrize("missing", ["all", "coverage", "expiry"])
+def test_unqualified_authority_stops_before_even_recreation(transaction, missing):
+    plan, authority, digest = transaction
+    if missing == "coverage":
+        authority.fence = replace(authority.fence, excluded_paths=frozenset({"console"}))
+    if missing == "expiry":
+        authority.fence = replace(authority.fence, through_confirmed_withdrawal=False)
+    with pytest.raises(PolicyError, match="SERVICE_EXCLUSIVE_AUTHORITY_REQUIRED"):
+        apply_next(plan, None if missing == "all" else authority, [], approved_sha256=digest)
+    assert not authority.effects
+
+
+def test_wrong_render_or_extra_effective_router_stops_before_windows_stage(transaction):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, 1)
+    authority.observation.state["traefik"]["runtime"]["http"]["routers"]["foreign"] = {
+        "entryPoints": ["tailnet-ollama"], "service": "wrong",
+    }
+    with pytest.raises(PolicyError, match="SERVICE_READBACK_DRIFT"):
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    assert authority.effects == ["recreate"]
+
+
+def test_confirmed_partial_rolls_back_runtime_and_preserves_existing_serve(transaction):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, 1)
+    authority.windows_fail = True
+    with pytest.raises(PolicyError, match="SERVICE_WINDOWS_ROUTE_UNQUALIFIED"):
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    reversed_receipt = rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+    finish_withdrawal(plan, authority, receipts, [reversed_receipt], approved_sha256=digest)
+    assert authority.effects == ["recreate", "undo-recreate"]
+    assert authority.observation.state == plan["baseline"]
+    assert authority.closed
+
+
+def test_full_round_trip_keeps_authority_through_propagated_denial(transaction):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]))
+    assert authority.effects[-1] == "grants" and authority.observation.state["policy"] != POLICY
+    assert not authority.closed
+    reversals = []
+    for _ in receipts:
+        reversals.append(rollback_next(plan, authority, receipts, reversals, approved_sha256=digest))
+    assert authority.effects[len(receipts)] == "undo-grants"
+    assert authority.effects[-1] == "undo-recreate"
+    assert authority.observation.state == plan["baseline"]
+    assert not authority.closed
+    finish_withdrawal(plan, authority, receipts, reversals, approved_sha256=digest)
+    assert authority.closed
+
+
+@pytest.mark.parametrize("failure", ["readback", "lineage"])
+def test_uncertain_effect_holds_and_cannot_be_retried(transaction, failure):
+    plan, authority, digest = transaction
+    if failure == "readback":
+        authority.drift_after = "recreate"
+    else:
+        authority.proof_fail = "recreate"
+    with pytest.raises(PolicyError, match="SERVICE_WRITE_UNCERTAIN"):
+        apply_next(plan, authority, [], approved_sha256=digest)
+    writes = list(authority.effects)
+    with pytest.raises(PolicyError):
+        apply_next(plan, authority, [], approved_sha256=digest)
+    assert authority.effects == writes and not authority.closed
+
+
+def test_confirmed_grant_can_be_withdrawn_after_failed_propagation(transaction):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1)
+    authority.access_fail = True
+    with pytest.raises(ServiceAcceptanceError) as grant:
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    receipts.append(grant.value.receipt)
+    assert authority.effects[-1] == "grants" and not authority.closed
+    with pytest.raises(ServiceAcceptanceError) as withdrawal:
+        rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+    reversals = [withdrawal.value.receipt]
+    assert authority.effects[-1] == "undo-grants" and authority.observation.state["policy"] == POLICY
+    with pytest.raises(PolicyError, match="SERVICE_ACCESS_READBACK_UNQUALIFIED"):
+        rollback_next(plan, authority, receipts, reversals, approved_sha256=digest)
+    assert authority.effects[-1] == "undo-grants" and not authority.closed
+    authority.access_fail = False
+    for _ in receipts[1:]:
+        reversals.append(rollback_next(plan, authority, receipts, reversals, approved_sha256=digest))
+    finish_withdrawal(plan, authority, receipts, reversals, approved_sha256=digest)
+    assert authority.closed and authority.observation.state == plan["baseline"]
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "wrong_service_hostname", "wrong_proxy_authority", "unknown_method", "unknown_path", "wrong_rewrite",
+    "sibling_hostname", "retained_hostname",
+])
+def test_each_refusal_case_must_pass_before_grants(transaction, case):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1)
+    authority.failed_route_case = (case, "ollama")
+    with pytest.raises(PolicyError, match="SERVICE_WINDOWS_ROUTE_UNQUALIFIED"):
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    assert "grants" not in authority.effects
+
+
+def test_restart_recovers_unreturned_confirmed_receipt_for_withdrawal(transaction, monkeypatch):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1)
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_homelab.service_release._verify_access", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            apply_next(plan, authority, receipts, approved_sha256=digest)
+    restarted = FakeAuthority(deepcopy(plan))
+    restarted.observation = deepcopy(authority.observation)
+    restarted.confirmed_writes = authority.confirmed_writes
+    recovered, reversals = recover_receipts(deepcopy(plan), restarted, approved_sha256=digest)
+    assert len(recovered) == len(plan["stages"]) and not reversals and restarted.effects == []
+    original = restarted.observation
+    restarted.observation = replace(original, generation="unexpected-generation")
+    with pytest.raises(PolicyError, match="SERVICE_READBACK_DRIFT"):
+        recover_receipts(plan, restarted, approved_sha256=digest)
+    restarted.observation = original
+    restored = rollback_next(plan, restarted, recovered, [], approved_sha256=digest)
+    assert restored["action"] == "undo-grants" and restarted.effects == ["undo-grants"]
+    assert restarted.observation.state["policy"] == POLICY and not restarted.closed
+
+
+def test_private_reader_refuses_fifo_without_waiting(tmp_path):
+    tmp_path.chmod(0o700)
+    fifo = tmp_path / "private-input"
+    os.mkfifo(fifo, 0o600)
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys; from agent_homelab.service_cli import _read;"
+         " _read(sys.argv[1])", str(fifo)], capture_output=True, text=True, timeout=5, check=False,
+    )
+    assert result.returncode != 0 and "PRIVATE_FILE_UNSAFE" in result.stderr
+
+
+def test_stale_rollback_refuses_a_new_equivalent_observation(transaction):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, 1)
+    authority.observation = replace(authority.observation, generation="intervening")
+    with pytest.raises(PolicyError, match="SERVICE_READBACK_DRIFT"):
+        rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+    assert authority.effects == ["recreate"]
+
+
+def deny_tree_access(monkeypatch, forbidden):
+    """Trace filesystem operations underneath the opposite release tree."""
+    forbidden = os.fspath(forbidden)
+
+    def check(path, dir_fd=None):
+        if isinstance(path, int):
+            return
+        name = os.fsdecode(path)
+        if not os.path.isabs(name):
+            root = os.getcwd() if dir_fd is None else os.readlink(f"/proc/self/fd/{dir_fd}")
+            name = os.path.join(root, name)
+        assert os.path.commonpath((os.path.normpath(name), forbidden)) != forbidden, name
+
+    for operation in ("open", "stat", "lstat", "mkdir", "unlink", "rmdir", "listdir", "scandir"):
+        original = getattr(os, operation)
+
+        def traced(path, *args, _original=original, **kwargs):
+            check(path, kwargs.get("dir_fd"))
+            return _original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, operation, traced)
+    for operation in ("rename", "replace"):
+        original = getattr(os, operation)
+
+        def traced_rename(source, target, *args, _original=original, **kwargs):
+            check(source, kwargs.get("src_dir_fd"))
+            check(target, kwargs.get("dst_dir_fd"))
+            return _original(source, target, *args, **kwargs)
+
+        monkeypatch.setattr(os, operation, traced_rename)
+    original_open = Path.open
+
+    def traced_path(path, *args, **kwargs):
+        check(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", traced_path)
+
+
+def test_service_cli_applies_and_rolls_back_without_opening_incumbent(transaction, monkeypatch, tmp_path):
+    plan, authority, digest = transaction
+    directory = tmp_path / "state"
+    plan_file = directory / "plan.json"
+    plan_file.touch(mode=0o600)
+    plan_file.write_bytes(_json(plan))
+    args = ["--plan", str(plan_file), "--approved-sha256", digest]
+    progress = directory / "progress.json"
+    original = service_cli.run
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, Path(plan["baseline"]["incumbent"]["root"]))
+        assert main(["service-release", "deploy", *args, "--receipt", str(progress)]) == 2
+        assert not progress.exists()
+        patch.setattr(service_cli, "run", lambda args: original(args, authority=authority))
+        assert main(["service-release", "deploy", *args, "--receipt", str(progress)]) == 0
+        undo = directory / "undo.json"
+        assert main(["service-release", "rollback", *args, "--progress", str(progress), "--receipt", str(undo)]) == 0
+        closed = directory / "closed.json"
+        assert main(["service-release", "rollback", *args, "--progress", str(undo), "--receipt", str(closed)]) == 0
+    assert authority.effects == ["recreate", "undo-recreate"]
+    assert authority.closed
+    root = Path(plan["baseline"]["incumbent"]["root"])
+    assert tree_digest(root) == plan["baseline"]["incumbent"]["installed_sha256"]
+
+
+def test_ordinary_cli_apply_and_automatic_rollback_ignore_service_tree(tmp_path, example, saved, monkeypatch):
+    old = deepcopy(bundle(example)["inventory"])
+    for name in APPS:
+        old["services"][name]["upstream"].pop("bridge")
+    destination = tmp_path / "incumbent" / "nodes" / "edge"
+    render_path = tmp_path / "ordinary-render"
+    old["nodes"]["edge"]["deploy"] = {
+        "mode": "local", "root": str(destination), "reload_command": ["fixture-reload"],
+    }
+    inventory = save_inventory(tmp_path, old)
+    applied = []
+    baseline_digest = tree_digest(destination)
+
+    def fail_reload(cmd, *, cwd, check):
+        assert cmd == ["fixture-reload"] and check
+        applied.append(tree_digest(cwd))
+        raise subprocess.CalledProcessError(1, cmd)
+
+    service = Path(saved["namespace"]["parent"])
+    original_service = tree_digest(service)
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, service)
+        patch.setattr("agent_homelab.deploy.subprocess.run", fail_reload)
+        assert main(["render", "--inventory", str(inventory.path), "--output", str(render_path)]) == 0
+        (render_path / "nodes" / "edge" / "fixture-change").write_text("new")
+        args = ["--inventory", str(inventory.path), "--rendered", str(render_path), "--node", "edge"]
+        assert main(["plan", *args]) == 0
+        with pytest.raises(subprocess.CalledProcessError):
+            main(["apply", *args])
+        assert tree_digest(destination) == baseline_digest
+    assert len(applied) == 1 and applied[0] != baseline_digest
+    assert tree_digest(service) == original_service
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.parametrize("damage", ["parent", "lock", "writable", "symlink", "busy", "mount"])
+def test_destination_substitution_has_zero_effects(transaction, rollback, damage):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, int(rollback))
+    parent = Path(plan["baseline"]["namespace"]["parent"])
+    lock = parent / "release.lock"
+    locked = None
+    if damage == "parent" or damage == "symlink":
+        retired = parent.with_name("original-parent")
+        parent.rename(retired)
+        if damage == "parent":
+            parent.mkdir(mode=0o700)
+            lock.touch(mode=0o600)
+        else:
+            parent.symlink_to(retired, target_is_directory=True)
+    elif damage == "lock":
+        lock.rename(parent / "original-lock")
+        lock.touch(mode=0o600)
+    elif damage == "writable":
+        parent.chmod(0o770)
+    elif damage == "mount":
+        plan["baseline"]["namespace"]["ancestry"][-1]["mount"] += 1
+        digest = _digest(plan)
+    else:
+        locked = lock.open("rb")
+        fcntl.flock(locked.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    before = tree_digest(parent)
+    previous_effects = list(authority.effects)
+    try:
+        with pytest.raises(PolicyError, match="SERVICE_(DESTINATION|LOCK)"):
+            if rollback:
+                rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+            else:
+                apply_next(plan, authority, [], approved_sha256=digest)
+        assert authority.effects == previous_effects
+        assert tree_digest(parent) == before
+    finally:
+        if locked:
+            locked.close()
+
+
+@pytest.mark.parametrize("damage", ["same", "ancestor", "child", "alias"])
+def test_no_cross_root_overlap_is_accepted(example, saved, tmp_path, damage):
+    root = Path(saved["namespace"]["parent"])
+    if damage == "same":
+        saved["incumbent"]["root"] = str(root)
+    elif damage == "ancestor":
+        saved["incumbent"]["root"] = str(root.parent)
+    elif damage == "child":
+        saved["incumbent"]["root"] = str(root / "child")
+    else:
+        identity = saved["namespace"]["ancestry"][-1]
+        saved["incumbent"]["ancestry"].append({"device": identity["device"], "inode": identity["inode"]})
+    with pytest.raises(PolicyError, match="SERVICE_DESTINATION_OVERLAP"):
+        inspect_services(bundle(example), saved, tmp_path / "refused")
+    assert not (tmp_path / "refused").exists()
+
+
+@pytest.mark.parametrize("damage", ["stale-witness", "wrong-witness", "wrong-host"])
+def test_stale_or_wrong_authority_refuses_effects(transaction, damage):
+    plan, authority, digest = transaction
+    if damage == "stale-witness":
+        authority.observed = 1
+    elif damage == "wrong-witness":
+        authority.incumbent["runtime_sha256"] = "0" * 64
+    else:
+        authority.host = "other-fixture"
+    with pytest.raises(PolicyError, match="SERVICE_(DESTINATION_HOST|INCUMBENT_EVIDENCE)"):
+        apply_next(plan, authority, [], approved_sha256=digest)
+    assert not authority.effects
+
+
+def test_service_cli_refuses_malformed_private_input_before_output(tmp_path):
+    source = tmp_path / "source.json"
+    source.touch(mode=0o600)
+    source.write_bytes(b'{"inventory": {}, "inventory": {}}')
+    output = tmp_path / "output"
+    output.mkdir(mode=0o700)
+    assert main(["service-release", "render", "--bundle", str(source), "--baseline", str(source),
+                 "--output-dir", str(output)]) == 2
+    assert list(output.iterdir()) == []
+
+
+@pytest.mark.parametrize("step", range(7))
+def test_unverified_transition_at_each_stage_holds_entire_owned_lineage(transaction, step):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, step)
+    authority.proof_fail = plan["stages"][step]["action"]
+    with pytest.raises(PolicyError, match="SERVICE_WRITE_UNCERTAIN"):
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    with pytest.raises(PolicyError, match="SERVICE_ATTEMPT_ALREADY_STARTED"):
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    with pytest.raises(PolicyError, match="SERVICE_ATTEMPT_HELD"):
+        recover_receipts(plan, authority, approved_sha256=digest)
+    assert len(authority.effects) == step + 1 and not authority.closed
+
+
+def test_lost_custody_after_entry_holds_without_using_replacement_tree(transaction, monkeypatch):
+    plan, authority, digest = transaction
+    root = Path(plan["baseline"]["namespace"]["parent"])
+    original = authority.replace
+
+    def lose_target(*args, **kwargs):
+        proof = original(*args, **kwargs)
+        root.rename(root.with_name("retired-service"))
+        root.mkdir(mode=0o700)
+        (root / "release.lock").touch(mode=0o600)
+        authority.during_read = None
+        return proof
+
+    monkeypatch.setattr(authority, "replace", lose_target)
+    with pytest.raises(PolicyError, match="SERVICE_WRITE_UNCERTAIN"):
+        apply_next(plan, authority, [], approved_sha256=digest)
+    with pytest.raises(PolicyError, match="SERVICE_DESTINATION_DRIFT"):
+        recover_receipts(plan, authority, approved_sha256=digest)
+    assert [p.name for p in root.iterdir()] == ["release.lock"]
+    assert authority.effects == ["recreate"] and not authority.closed
+
+
+def test_service_cli_rejects_output_in_incumbent_before_any_access(example, saved, tmp_path, monkeypatch):
+    source, baseline = tmp_path / "bundle.json", tmp_path / "baseline.json"
+    for path, data in ((source, bundle(example)), (baseline, saved)):
+        path.touch(mode=0o600)
+        path.write_bytes(_json(data))
+    destination = Path(saved["incumbent"]["root"])
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, destination)
+        assert main(["service-release", "render", "--bundle", str(source), "--baseline", str(baseline),
+                     "--output-dir", str(destination)]) == 2
