@@ -177,3 +177,20 @@ is wired explicitly. The Source tests supply fake agents and disposable
 directories. A separate live-edge approval and qualification are required for
 starting the dedicated Traefik instance or changing Windows Serve or tailnet
 policy.
+
+A split installation uses the host-provisioned, root-owned
+`/etc/agent-homelab/release-boundary.json` (mode 0644). It binds `ordinary`
+and `service` to different non-root executor UIDs and separate mode 0700
+workspaces. Each record carries its `uid`, absolute `workspace`, exact
+`target` within that workspace, and the workspace `identity` (device, inode
+and mount ID). The ordinary deploy target is local when this binding is
+active. The Service CLI checks its private inputs, outputs and journal before
+opening them. Each executor must have exclusive access to its own workspace.
+An ordinary-only installation can continue using the ordinary commands
+without the split binding. Provisioning either executor or the binding is a
+separate operational step.
+
+The renderer freezes artifacts from the bytes it writes. The release
+controller verifies the staged candidate or retained preimage through a
+held generation descriptor before a switch. The executor must use that
+same descriptor for launch and readback.

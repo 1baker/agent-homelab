@@ -5,7 +5,7 @@ There is deliberately no provider, Windows, or Traefik effect adapter here.
 from __future__ import annotations
 
 import re
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
@@ -17,7 +17,7 @@ import yaml
 from .service_journal import _attempt_store, _directory_identity, _valid_version, journal_write
 from .service_namespace import Namespace, check_disjoint, check_separate_paths, hold_namespace
 from .service_policy import CandidateError, candidate_policy
-from .service_render import APPS, render_service
+from .service_render import APPS, artifact_digest, render_service
 from .tailscale_policy import PolicyError, _if_match, _json, _sha
 
 _SHA = re.compile(r"[0-9a-f]{64}")
@@ -122,6 +122,11 @@ def _device_addresses(baseline: dict, approval: dict) -> list[str]:
 
 def inspect_services(bundle: dict, baseline: dict, rendered_dir: Path) -> dict:
     """Render only the Service candidate against independently supplied incumbent evidence."""
+    evidence, _ = _inspect_services(bundle, baseline, rendered_dir)
+    return evidence
+
+
+def _inspect_services(bundle: dict, baseline: dict, rendered_dir: Path) -> tuple[dict, dict[str, str]]:
     try:
         selected = {name: bundle["tailnet_services"][name] for name in APPS}
         tailnet, host, records = _identity(baseline, selected)
@@ -143,10 +148,10 @@ def inspect_services(bundle: dict, baseline: dict, rendered_dir: Path) -> dict:
                  and ((current["installed_sha256"] is None and current["runtime"] is None)
                       or (_SHA.fullmatch(current["installed_sha256"]) and isinstance(current["runtime"], dict))),
                  "SERVICE_INSTALLED_TREE_UNVERIFIED")
-        candidate = render_service(bundle, rendered_dir)
+        candidate, artifact = render_service(bundle, rendered_dir)
         _require(current["installed_sha256"] != candidate["desired_digest"], "SERVICE_NO_RENDER_CHANGE")
         return {"tailnet": tailnet, "host": host, "records": records, **candidate,
-                "baseline_sha256": _digest(baseline)}
+                "baseline_sha256": _digest(baseline)}, artifact
     except (KeyError, TypeError, ValueError, AttributeError, OSError, yaml.YAMLError) as exc:
         if isinstance(exc, PolicyError):
             raise
@@ -185,7 +190,7 @@ def prepare_services(
     bundle: dict, baseline: dict, approval: dict, *, rendered_dir: Path, state_dir: Path,
 ) -> dict:
     try:
-        evidence = inspect_services(bundle, baseline, rendered_dir)
+        evidence, artifact = _inspect_services(bundle, baseline, rendered_dir)
         _require(
             set(approval) == {"account", "devices", "actor", "authority_sha256", "evidence_sha256", "baseline_sha256"}
             and approval["evidence_sha256"] == _digest(evidence)
@@ -213,10 +218,7 @@ def prepare_services(
                 "actor": approval["actor"], "authority_sha256": approval["authority_sha256"],
                 "tailnet": evidence["tailnet"], "host": evidence["host"], "services": sorted(evidence["records"]),
             },
-            "artifact": {
-                path.relative_to(rendered_dir).as_posix(): path.read_text()
-                for path in sorted(rendered_dir.rglob("*")) if path.is_file()
-            },
+            "artifact": artifact,
             "transaction_directory": _directory_identity(state_dir),
             "stages": _stages(preimage, evidence, candidate),
         }
@@ -266,7 +268,8 @@ class ExclusiveSession(Protocol):
     Snapshot equality and a policy-only If-Match are insufficient. A session
     context ending must not drop the authority after a write or uncertainty.
     The target executor receives only the locked Service capability. It uses
-    that handle for staging, promotion, generation-bound launch and rollback.
+    the verified generation descriptor for promotion, generation-bound launch
+    and rollback. The controller stages candidates before calling replace.
     The independent witness authenticates incumbent evidence without giving
     this executor access to the incumbent tree.
     """
@@ -280,7 +283,8 @@ class ExclusiveSession(Protocol):
     def access_readback(self, observation: Observation) -> dict: ...
     def replace(self, action: str, before: Observation, desired: dict, *,
                 operation_id: str, fence: AuthorityProof, namespace: Namespace,
-                artifact: dict[str, bytes], restore_generation: str | None) -> WriteProof: ...
+                tree_generation: str | None, tree_fd: int | None,
+                tree_sha256: str | None) -> WriteProof: ...
     def finish_withdrawal(self, observation: Observation, fence: AuthorityProof) -> None: ...
 
 
@@ -382,16 +386,33 @@ def _verify_access(session, plan, observation, *, active):
 def _transition(session, namespace, plan, store, fence, name, action, current, desired):
     _verify_service_tree(namespace, current)
 
+    tree_sha256 = desired["traefik"]["installed_sha256"]
+    next_tree = current.tree_generation
+    if action == "recreate":
+        _require(artifact_digest(plan["artifact"]) == tree_sha256, "SERVICE_CANDIDATE_MISMATCH")
+    elif action == "undo-recreate":
+        next_tree = plan["readback"]["tree_generation"]
+        if next_tree is not None:
+            _require(namespace.generation_digest(next_tree) == tree_sha256, "SERVICE_ROLLBACK_PREIMAGE_MISMATCH")
+
     def write(operation_id):
         _require(_proof(session, plan["binding"]) == fence, "SERVICE_AUTHORITY_CHANGED")
         store.verify()
         namespace.verify()
         _verify_incumbent(session, plan)
-        proof = session.replace(
-            action, current, deepcopy(desired), operation_id=operation_id, fence=fence, namespace=namespace,
-            artifact={path: value.encode() for path, value in plan["artifact"].items()} if action == "recreate" else {},
-            restore_generation=plan["readback"]["tree_generation"] if action == "undo-recreate" else None,
-        )
+        expected_tree = next_tree
+        if action == "recreate":
+            files = {name: body.encode() for name, body in plan["artifact"].items()}
+            expected_tree = namespace.stage(operation_id, files)
+        if action.endswith("recreate") and expected_tree is not None:
+            generation = namespace.verified_generation(expected_tree, tree_sha256)
+        else:
+            generation = nullcontext()
+        with generation as tree_fd:
+            proof = session.replace(
+                action, current, deepcopy(desired), operation_id=operation_id, fence=fence, namespace=namespace,
+                tree_generation=expected_tree, tree_fd=tree_fd, tree_sha256=tree_sha256,
+            )
         _require(
             isinstance(proof, WriteProof) and proof.operation_id == operation_id
             and proof.previous_generation == current.generation and proof.generation != current.generation
@@ -411,11 +432,6 @@ def _transition(session, namespace, plan, store, fence, name, action, current, d
         )
         _verify_service_tree(namespace, applied)
         _verify_incumbent(session, plan)
-        expected_tree = current.tree_generation
-        if action == "recreate":
-            expected_tree = "generation-" + operation_id
-        elif action == "undo-recreate":
-            expected_tree = plan["readback"]["tree_generation"]
         _require(applied.tree_generation == expected_tree, "SERVICE_GENERATION_DRIFT")
         return {"tree_generation": applied.tree_generation, "applied_etag": _digest(applied.state),
                 "applied_generation": applied.generation, "policy_etag": applied.policy_etag,

@@ -184,7 +184,7 @@ class Namespace:
         os.fsync(self._fd)
         return token
 
-    def generation_digest(self, token):
+    def _digest_fd(self, root):
         digest = hashlib.sha256()
         size = 0
 
@@ -210,9 +210,20 @@ class Namespace:
                 _require(size <= MAX_BODY)
                 digest.update((prefix + name).encode() + b"\0" + body + b"\0")
 
-        with self.generation(token) as fd:
-            add_tree(fd, "")
+        add_tree(root, "")
         return digest.hexdigest()
+
+    def generation_digest(self, token):
+        with self.generation(token) as fd:
+            return self._digest_fd(fd)
+
+    @contextmanager
+    def verified_generation(self, token, expected_sha256):
+        with self.generation(token) as fd:
+            _require(self._digest_fd(fd) == expected_sha256, "SERVICE_STAGED_ARTIFACT_MISMATCH")
+            yield fd
+            with self.generation(token) as readback_fd:
+                _require(_identity(fd) == _identity(readback_fd), "SERVICE_STAGED_ARTIFACT_MISMATCH")
 
     @staticmethod
     def _write(fd, name, body):
@@ -222,13 +233,15 @@ class Namespace:
             stream.flush()
             os.fsync(stream.fileno())
 
-    def activate(self, token, operation_id, *, expected):
+    def activate(self, token, operation_id, *, expected, expected_sha256, tree_fd):
         _require(_OPERATION.fullmatch(operation_id) and self.current() == expected, "SERVICE_GENERATION_DRIFT")
         if token is None:
             _require(expected is not None, "SERVICE_GENERATION_DRIFT")
             os.unlink(ACTIVE, dir_fd=self._fd)
         else:
-            with self.generation(token):
+            with self.verified_generation(token, expected_sha256) as current_fd:
+                _require(tree_fd is not None and _identity(tree_fd) == _identity(current_fd),
+                         "SERVICE_STAGED_ARTIFACT_MISMATCH")
                 temporary = ".active-" + operation_id
                 self._write(self._fd, temporary, token.encode("ascii"))
                 self.verify()

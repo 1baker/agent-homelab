@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from . import __version__, service_cli, tailscale_policy
+from . import __version__, release_boundary, service_cli, tailscale_policy
 from .bootstrap import bootstrap_node, create_recovery_bundle
 from .deploy import apply_plan, build_plan, format_plan
 from .migrations import migrate_payload
@@ -126,15 +126,20 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(_inventory_summary(inventory.data), indent=2, sort_keys=True))
             return 0
         if args.command == "render":
+            boundary = release_boundary.ordinary_inputs(args)
             inventory = load_inventory(args.inventory)
             print(json.dumps(render_inventory(inventory, args.output), indent=2, sort_keys=True))
             return 0
         if args.command == "plan":
+            boundary = release_boundary.ordinary_inputs(args)
             inventory = load_inventory(args.inventory)
+            release_boundary.ordinary_destination(boundary, inventory, args)
             print(format_plan(build_plan(inventory, args.rendered, args.node)))
             return 0
         if args.command == "apply":
+            boundary = release_boundary.ordinary_inputs(args)
             inventory = load_inventory(args.inventory)
+            release_boundary.ordinary_destination(boundary, inventory, args)
             plan = build_plan(inventory, args.rendered, args.node)
             print(json.dumps(apply_plan(inventory, plan, dry_run=args.dry_run), indent=2, sort_keys=True))
             return 0

@@ -12,11 +12,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from agent_homelab import service_cli, tunnel_edge
+from agent_homelab import release_boundary, service_cli, tunnel_edge
 from agent_homelab.cli import main
 from agent_homelab.model import load_inventory
 from agent_homelab.render import render_inventory, tree_digest
-from agent_homelab.service_namespace import namespace_binding
+from agent_homelab.service_namespace import hold_namespace, namespace_binding
 from agent_homelab.service_release import (
     AuthorityProof,
     Observation,
@@ -79,13 +79,13 @@ def example(monkeypatch):
 
 
 @pytest.fixture
-def saved(example, tmp_path):
+def saved(example, tmp_path, tmp_path_factory):
     old = deepcopy(example)
     del old["tailnet_services"]
     for app in APPS:
         del old["services"][app]["upstream"]["bridge"]
     inventory = save_inventory(tmp_path, old)
-    old_render = tmp_path / "incumbent"
+    old_render = tmp_path_factory.mktemp("ordinary-release") / "incumbent"
     render_inventory(inventory, old_render)
     old_runtime = tunnel_edge.dynamic_config(old, "edge")
     for router in old_runtime["http"]["routers"].values():
@@ -214,7 +214,8 @@ class FakeAuthority:
                 "denied_other_devices": True, "denied_extra_ports": True, "denied_lan_bastion": True,
                 "funnel_off": True, "propagated": not self.access_fail}
 
-    def replace(self, action, before, desired, *, operation_id, fence, namespace, artifact, restore_generation):
+    def replace(self, action, before, desired, *, operation_id, fence, namespace,
+                tree_generation, tree_fd, tree_sha256):
         if self.drift_in_grant_write and action == "grants":
             # The policy ETag and generation are unchanged. Inject a second host
             # after the caller's final good read, at the fake effect boundary.
@@ -222,14 +223,12 @@ class FakeAuthority:
         if self.observation != before or fence != self.fence:
             raise PolicyError("FAKE_CONDITIONAL_WRITE_REFUSED")
         self._assert_locked()
-        tree = before.tree_generation
-        if action == "recreate":
-            tree = namespace.stage(operation_id, artifact)
-            namespace.activate(tree, operation_id, expected=before.tree_generation)
-        elif action == "undo-recreate":
-            tree = restore_generation
-            namespace.activate(tree, operation_id, expected=before.tree_generation)
+        tree = tree_generation
         if action.endswith("recreate"):
+            if tree is not None:
+                assert os.path.isdir(f"/proc/self/fd/{tree_fd}")
+            namespace.activate(tree, operation_id, expected=before.tree_generation, expected_sha256=tree_sha256,
+                               tree_fd=tree_fd)
             self.during_read = self._assert_locked
         self.effects.append(action)
         self.confirmed_writes += 1
@@ -332,7 +331,23 @@ def test_prepare_holds_on_unqualified_baseline(example, saved, tmp_path, change)
         prepare(tmp_path, example, saved)
 
 
+def fake_boundary(monkeypatch, role, ordinary, service):
+    uid = os.getuid()
+    pair = release_boundary.BoundaryPair(
+        release_boundary.ReleaseBoundary(*ordinary, uid),
+        release_boundary.ReleaseBoundary(*service, uid),
+    )
+    monkeypatch.setattr(release_boundary, "current", lambda name: pair if name == role else pytest.fail(name))
+
+
+def fake_service_boundary(monkeypatch, workspace, baseline):
+    incumbent = Path(baseline["incumbent"]["root"])
+    fake_boundary(monkeypatch, "service", (incumbent.parents[2], incumbent),
+                  (workspace, Path(baseline["namespace"]["parent"])))
+
+
 def test_offline_cli_renders_and_freezes_approved_plan(example, saved, tmp_path, monkeypatch):
+    fake_service_boundary(monkeypatch, tmp_path, saved)
     from agent_homelab import tailscale_policy
     monkeypatch.setattr(tailscale_policy, "PolicyClient", lambda *_: pytest.fail("live client constructed"))
     bundle_file, baseline_file, approval_file = [tmp_path / name for name in
@@ -568,6 +583,7 @@ def test_service_cli_applies_and_rolls_back_without_opening_incumbent(transactio
     args = ["--plan", str(plan_file), "--approved-sha256", digest]
     progress = directory / "progress.json"
     original = service_cli.run
+    fake_service_boundary(monkeypatch, tmp_path, plan["baseline"])
     with monkeypatch.context() as patch:
         deny_tree_access(patch, Path(plan["baseline"]["incumbent"]["root"]))
         assert main(["service-release", "deploy", *args, "--receipt", str(progress)]) == 2
@@ -588,12 +604,15 @@ def test_ordinary_cli_apply_and_automatic_rollback_ignore_service_tree(tmp_path,
     old = deepcopy(bundle(example)["inventory"])
     for name in APPS:
         old["services"][name]["upstream"].pop("bridge")
-    destination = tmp_path / "incumbent" / "nodes" / "edge"
-    render_path = tmp_path / "ordinary-render"
+    work = tmp_path / "ordinary"
+    work.mkdir(mode=0o700)
+    destination = work / "incumbent"
+    destination.mkdir(mode=0o700)
+    render_path = work / "ordinary-render"
     old["nodes"]["edge"]["deploy"] = {
         "mode": "local", "root": str(destination), "reload_command": ["fixture-reload"],
     }
-    inventory = save_inventory(tmp_path, old)
+    inventory = save_inventory(work, old)
     applied = []
     baseline_digest = tree_digest(destination)
 
@@ -604,6 +623,7 @@ def test_ordinary_cli_apply_and_automatic_rollback_ignore_service_tree(tmp_path,
 
     service = Path(saved["namespace"]["parent"])
     original_service = tree_digest(service)
+    fake_boundary(monkeypatch, "ordinary", (work, destination), (service, service / "installed"))
     with monkeypatch.context() as patch:
         deny_tree_access(patch, service)
         patch.setattr("agent_homelab.deploy.subprocess.run", fail_reload)
@@ -691,7 +711,8 @@ def test_stale_or_wrong_authority_refuses_effects(transaction, damage):
     assert not authority.effects
 
 
-def test_service_cli_refuses_malformed_private_input_before_output(tmp_path):
+def test_service_cli_refuses_malformed_private_input_before_output(tmp_path, saved, monkeypatch):
+    fake_service_boundary(monkeypatch, tmp_path, saved)
     source = tmp_path / "source.json"
     source.touch(mode=0o600)
     source.write_bytes(b'{"inventory": {}, "inventory": {}}')
@@ -739,6 +760,7 @@ def test_lost_custody_after_entry_holds_without_using_replacement_tree(transacti
 
 
 def test_service_cli_rejects_output_in_incumbent_before_any_access(example, saved, tmp_path, monkeypatch):
+    fake_service_boundary(monkeypatch, tmp_path, saved)
     source, baseline = tmp_path / "bundle.json", tmp_path / "baseline.json"
     for path, data in ((source, bundle(example)), (baseline, saved)):
         path.touch(mode=0o600)
@@ -748,3 +770,156 @@ def test_service_cli_rejects_output_in_incumbent_before_any_access(example, save
         deny_tree_access(patch, destination)
         assert main(["service-release", "render", "--bundle", str(source), "--baseline", str(baseline),
                      "--output-dir", str(destination)]) == 2
+
+
+@pytest.mark.parametrize("field", ["bundle", "baseline", "approval", "output-dir", "plan", "progress", "receipt"])
+@pytest.mark.parametrize("alias", ["direct", "symlink", "mount"])
+def test_service_cli_rejects_every_opposite_root_operand(saved, tmp_path, monkeypatch, field, alias):
+    fake_service_boundary(monkeypatch, tmp_path, saved)
+    forbidden = Path(saved["incumbent"]["root"])
+    trusted = tmp_path / "local"
+    trusted.mkdir(mode=0o700)
+    suspect = forbidden / "fixture-input"
+    if alias == "symlink":
+        symlink = tmp_path / "alias"
+        symlink.symlink_to(forbidden, target_is_directory=True)
+        suspect = symlink / "fixture-input"
+    elif alias == "mount":
+        mount = tmp_path / "alias"
+        monkeypatch.setattr(release_boundary, "_mounts", lambda: {mount})
+        suspect = mount / "fixture-input"
+    if field in {"bundle", "baseline", "approval", "output-dir"}:
+        action = "plan"
+        values = dict.fromkeys(("bundle", "baseline", "approval", "output-dir"), str(trusted))
+        values["approval-sha256"] = "1" * 64
+    else:
+        action = "deploy"
+        values = dict.fromkeys(("plan", "progress", "receipt"), str(trusted))
+        values["approved-sha256"] = "1" * 64
+    values[field] = str(suspect)
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, forbidden)
+        patch.setattr(service_cli, "_read", lambda _: pytest.fail("Service input opened before boundary check"))
+        args = [item for key, value in values.items() for item in ("--" + key, value)]
+        assert main(["service-release", action, *args]) == 2
+
+
+@pytest.mark.parametrize("field", ["inventory", "output", "rendered", "destination", "alias"])
+def test_ordinary_cli_rejects_opposite_root_before_access(example, saved, tmp_path, monkeypatch, field):
+    service = Path(saved["namespace"]["parent"])
+    work = tmp_path / "ordinary"
+    work.mkdir(mode=0o700)
+    target = work / "incumbent"
+    old = deepcopy(bundle(example)["inventory"])
+    for name in APPS:
+        old["services"][name]["upstream"].pop("bridge")
+    old["nodes"]["edge"]["deploy"] = {"mode": "local", "root": str(service if field == "destination" else target)}
+    inventory = save_inventory(work, old)
+    rendered = work / "rendered"
+    rendered.mkdir()
+    alias = work / "alias"
+    alias.symlink_to(service, target_is_directory=True)
+    fake_boundary(monkeypatch, "ordinary", (work, target), (service, service / "installed"))
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, service)
+        if field in {"inventory", "output"}:
+            args = ["render", "--inventory", str(service / "input" if field == "inventory" else inventory.path),
+                    "--output", str(service / "render" if field == "output" else rendered)]
+        else:
+            selected = {"rendered": service, "alias": alias}.get(field, rendered)
+            args = ["apply", "--inventory", str(inventory.path), "--node", "edge", "--rendered", str(selected)]
+        assert main(args) == 2
+
+
+def test_modified_candidate_refused_before_publication(transaction):
+    plan, authority, _ = transaction
+    plan["artifact"]["compose.yaml"] += "\nfixture drift\n"
+    with pytest.raises(PolicyError, match="SERVICE_CANDIDATE_MISMATCH"):
+        apply_next(plan, authority, [], approved_sha256=_digest(plan))
+    assert authority.effects == []
+    assert list(Path(plan["baseline"]["namespace"]["parent"]).glob("generation-*")) == []
+
+
+def test_modified_staging_bytes_refused_before_effect(transaction, monkeypatch):
+    from agent_homelab.service_namespace import Namespace
+
+    plan, authority, digest = transaction
+    original = Namespace.stage
+
+    def corrupt_stage(namespace, operation, artifact):
+        return original(namespace, operation, {**artifact, "compose.yaml": b"fixture tamper"})
+
+    monkeypatch.setattr(Namespace, "stage", corrupt_stage)
+    with pytest.raises(PolicyError, match="SERVICE_WRITE_UNCERTAIN"):
+        apply_next(plan, authority, [], approved_sha256=digest)
+    assert authority.effects == []
+    assert not (Path(plan["baseline"]["namespace"]["parent"]) / "active-generation").exists()
+
+
+def test_modified_retained_preimage_refused_before_rollback(tmp_path, example, saved):
+    operation = "1" * 32
+    with hold_namespace(saved["namespace"]) as namespace:
+        existing = namespace.stage(operation, {"compose.yaml": b"previous private config"})
+        previous_digest = namespace.generation_digest(existing)
+        with namespace.generation(existing) as tree_fd:
+            namespace.activate(existing, operation, expected=None, expected_sha256=previous_digest, tree_fd=tree_fd)
+    saved["readback"]["tree_generation"] = existing
+    saved["traefik"] = {"installed_sha256": previous_digest, "runtime": {}}
+    plan = prepare(tmp_path, example, saved)
+    authority, digest = FakeAuthority(plan), _digest(plan)
+    receipts = advance(plan, authority, digest, 1)
+    (Path(saved["namespace"]["parent"]) / existing / "compose.yaml").write_bytes(b"tampered preimage")
+    with pytest.raises(PolicyError, match="SERVICE_ROLLBACK_PREIMAGE_MISMATCH"):
+        rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+    assert authority.effects == ["recreate"]
+
+
+def test_unqualified_executor_is_rejected_before_opening_workspace(saved, tmp_path, monkeypatch):
+    ordinary_root = Path(saved["incumbent"]["root"])
+    ordinary = release_boundary.ReleaseBoundary(ordinary_root.parent, ordinary_root, os.getuid() + 1)
+    service = release_boundary.ReleaseBoundary(tmp_path, Path(saved["namespace"]["parent"]), os.getuid() + 2)
+    pair = release_boundary.BoundaryPair(ordinary, service)
+    monkeypatch.setattr(release_boundary, "_qualified_bindings", lambda: (pair, {}))
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, ordinary.workspace)
+        with pytest.raises(PolicyError, match="RELEASE_WRONG_EXECUTOR"):
+            release_boundary.current("ordinary")
+
+
+def test_qualified_executor_reuses_only_its_workspace_identity(saved, tmp_path, monkeypatch):
+    uid = os.getuid()
+    incumbent = Path(saved["incumbent"]["root"])
+    home = tmp_path / "service-workspace"
+    home.mkdir(mode=0o700)
+    (home / "release.lock").touch(mode=0o600)
+    expected = namespace_binding(str(home), "fixture")["ancestry"][-1]
+    pair = release_boundary.BoundaryPair(
+        release_boundary.ReleaseBoundary(incumbent.parent, incumbent, uid + 1),
+        release_boundary.ReleaseBoundary(home, home / "installed", uid),
+    )
+    records = {"service": {"identity": expected}}
+    monkeypatch.setattr(release_boundary, "_qualified_bindings", lambda: (pair, records))
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, incumbent.parent)
+        assert release_boundary.current("service") is pair
+        records["service"]["identity"] = {**expected, "inode": expected["inode"] + 1}
+        with pytest.raises(PolicyError, match="RELEASE_WORKSPACE_DRIFT"):
+            release_boundary.current("service")
+
+
+def test_imported_plan_cannot_point_journal_at_incumbent(transaction, monkeypatch, tmp_path):
+    plan, authority, _ = transaction
+    fake_service_boundary(monkeypatch, tmp_path, plan["baseline"])
+    directory = tmp_path / "state"
+    forbidden = Path(plan["baseline"]["incumbent"]["root"])
+    plan["transaction_directory"]["path"] = str(forbidden)
+    source = directory / "plan.json"
+    source.touch(mode=0o600)
+    source.write_bytes(_json(plan))
+    original = service_cli.run
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, forbidden)
+        patch.setattr(service_cli, "run", lambda args: original(args, authority=authority))
+        assert main(["service-release", "deploy", "--plan", str(source), "--approved-sha256", _digest(plan),
+                     "--receipt", str(directory / "receipt.json")]) == 2
+    assert authority.effects == []

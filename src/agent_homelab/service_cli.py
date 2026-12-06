@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 
+from . import release_boundary
 from .service_namespace import _held_path, check_separate_paths
 from .service_policy import parse_private_json
 from .service_release import (
@@ -58,9 +59,10 @@ def _read(value: str) -> bytes:
         raise PolicyError("PRIVATE_FILE_UNAVAILABLE") from None
 
 
-def _prepare(args: argparse.Namespace) -> None:
+def _prepare(args: argparse.Namespace, pair: release_boundary.BoundaryPair) -> None:
     bundle = parse_private_json(_read(args.bundle))
     baseline = parse_private_json(_read(args.baseline))
+    _check_targets(baseline, pair)
     check_separate_paths(args.output_dir, baseline["incumbent"]["root"])
     check_separate_paths(args.output_dir, baseline["namespace"]["parent"])
     output = _directory(args.output_dir)
@@ -78,13 +80,23 @@ def _prepare(args: argparse.Namespace) -> None:
     _private_write(output / "plan.json", _json(plan))
 
 
-def _execute(args: argparse.Namespace, authority: ReleaseAuthority) -> None:
+def _check_targets(baseline, pair):
+    if (
+        release_boundary._absolute(baseline["incumbent"]["root"]) != pair.ordinary.target
+        or release_boundary._absolute(baseline["namespace"]["parent"]) != pair.service.target
+    ):
+        raise PolicyError("RELEASE_WRONG_DESTINATION")
+
+
+def _execute(args: argparse.Namespace, authority: ReleaseAuthority, pair: release_boundary.BoundaryPair) -> None:
     payload = _read(args.plan)
     digest = args.approved_sha256
     if _sha(payload) != digest:
         raise PolicyError("SERVICE_PLAN_HASH_MISMATCH")
     plan = parse_private_json(payload)
     baseline = plan["baseline"]
+    _check_targets(baseline, pair)
+    pair.service.operand(plan["transaction_directory"]["path"])
     check_separate_paths(args.receipt, baseline["incumbent"]["root"])
     check_separate_paths(args.receipt, baseline["namespace"]["parent"])
     receipt = _path(args.receipt)
@@ -103,6 +115,8 @@ def _execute(args: argparse.Namespace, authority: ReleaseAuthority) -> None:
         raise PolicyError("SERVICE_PROGRESS_UNQUALIFIED")
     applied, undone = progress["applied"], progress["undone"]
     try:
+        pair = release_boundary.current("service")
+        pair.service.side_inputs(args)
         if args.service_action == "deploy":
             if undone:
                 raise PolicyError("SERVICE_ROLLBACK_STARTED")
@@ -120,12 +134,14 @@ def _execute(args: argparse.Namespace, authority: ReleaseAuthority) -> None:
 
 def run(args: argparse.Namespace, *, authority: ReleaseAuthority | None = None) -> int:
     try:
+        pair = release_boundary.current("service")
+        pair.service.side_inputs(args)
         if args.service_action in ("render", "plan"):
-            _prepare(args)
+            _prepare(args, pair)
         elif authority is None:
             raise PolicyError("SERVICE_EXCLUSIVE_AUTHORITY_REQUIRED")
         else:
-            _execute(args, authority)
+            _execute(args, authority, pair)
     except PolicyError as exc:
         print(str(exc), file=sys.stderr)
         return 2

@@ -1,5 +1,6 @@
 """Render the two-Service instance without invoking the incumbent renderer."""
 
+import hashlib
 import json
 from copy import deepcopy
 from importlib.resources import files
@@ -10,7 +11,7 @@ from jsonschema import Draft202012Validator
 
 from . import tunnel_edge
 from .model import validate_inventory
-from .render import TRAEFIK_IMAGE, tree_digest
+from .render import TRAEFIK_IMAGE
 from .tailscale_policy import PolicyError
 
 APPS = ("screenshot-to-code", "ollama")
@@ -188,7 +189,14 @@ def _add_routes(data, selected, edge):
     return http, routes, units
 
 
-def render_service(bundle: dict, directory: Path) -> dict:
+def artifact_digest(artifact: dict[str, str]) -> str:
+    digest = hashlib.sha256()
+    for name in sorted(artifact, key=lambda name: Path(name).parts):
+        digest.update(name.encode() + b"\0" + artifact[name].encode() + b"\0")
+    return digest.hexdigest()
+
+
+def render_service(bundle: dict, directory: Path) -> tuple[dict, dict[str, str]]:
     if set(bundle) != {"inventory", "tailnet_services"}:
         raise PolicyError("SERVICE_INPUT_UNQUALIFIED")
     selected = bundle["tailnet_services"]
@@ -210,21 +218,18 @@ def render_service(bundle: dict, directory: Path) -> dict:
         "networks": [edge["docker_network"]],
     }}, "networks": {edge["docker_network"]: {"external": True}}}
     docs = {"traefik/traefik.yaml": static, "traefik/dynamic/services.yaml": {"http": http}, "compose.yaml": compose}
+    artifact = {name: yaml.safe_dump(value, sort_keys=True) for name, value in docs.items()}
+    artifact.update({f"systemd/{name}": value for name, value in units.items()})
     directory.mkdir(mode=0o700)
-    for name, value in docs.items():
+    for name, value in artifact.items():
         path = directory / name
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path.write_text(yaml.safe_dump(value, sort_keys=True))
-        path.chmod(0o600)
-    for name, value in units.items():
-        path = directory / "systemd" / name
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        path.write_text(value)
+        path.write_bytes(value.encode())
         path.chmod(0o600)
     http = deepcopy(http)
     for router in http["routers"].values():
         router["status"] = "enabled"
-    return {"desired_digest": tree_digest(directory), "routes": routes, "runtime": {
+    return {"desired_digest": artifact_digest(artifact), "routes": routes, "runtime": {
         "entrypoints": entrypoints, "publications": publications, "http": http,
         "tcp": {"routers": {}}, "udp": {"routers": {}},
-    }}
+    }}, artifact
