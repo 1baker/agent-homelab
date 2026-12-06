@@ -10,6 +10,7 @@ import yaml
 
 from . import tunnel_edge
 from .model import Inventory, edge_mode, topology_for
+from .promotion import SERVICE_MARKER, SERVICE_MARKER_BYTES
 
 TRAEFIK_IMAGE = "traefik:v3.7.8"
 
@@ -80,6 +81,8 @@ def _render_tunnel_node(data: dict[str, Any], node_name: str, node_dir: Path) ->
     _write_yaml(node_dir / "traefik" / "traefik.yaml", static)
     _write_yaml(node_dir / "traefik" / "dynamic" / "services.yaml", dynamic)
     _write_yaml(node_dir / "compose.yaml", tunnel_edge.compose_document(node, TRAEFIK_IMAGE, private_ports))
+    if private_ports:
+        (node_dir / SERVICE_MARKER).write_bytes(SERVICE_MARKER_BYTES)
     serve = tunnel_edge.tailscale_serve(node)
     if serve:
         _write_text(node_dir / "tailscale" / "serve.sh", serve)

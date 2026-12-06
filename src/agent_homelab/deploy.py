@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
 import shutil
 import subprocess
 import tarfile
 import tempfile
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +14,14 @@ import yaml
 
 from . import tunnel_edge
 from .model import Inventory, InventoryError
-from .render import tree_digest
+from .promotion import (
+    SERVICE_REFUSAL,
+    PromotionRefused,
+    destination_path,
+    digest_tree,
+    promote,
+    refuse_service,
+)
 
 _READ_INSTALLED = object()
 
@@ -54,7 +59,12 @@ def build_plan(
     current_digest = _current_digest(node, destination, mode) if observed_digest is _READ_INSTALLED else observed_digest
     if current_digest is not None and not isinstance(current_digest, str):
         raise InventoryError("Invalid installed tree observation")
-    desired_digest = tree_digest(source)
+    try:
+        desired_digest = digest_tree(source)
+    except PromotionRefused as exc:
+        raise InventoryError(str(exc)) from exc
+    if desired_digest is None:
+        raise InventoryError("Rendered deployment is unavailable")
     return DeploymentPlan(
         node=node_name,
         mode=mode,
@@ -69,145 +79,73 @@ def build_plan(
 
 
 def apply_plan(inventory: Inventory, plan: DeploymentPlan, *, dry_run: bool = False) -> dict[str, Any]:
-    if not dry_run:
-        _refuse_service_deployment(inventory, plan)
-    if dry_run or not plan.changed:
-        return {"status": "planned" if dry_run else "unchanged", "plan": plan.to_dict(), "reloaded": False}
-    if plan.mode == "local":
-        return _apply_local(plan)
-    if plan.mode == "ssh":
-        return _apply_ssh(inventory, plan)
-    raise InventoryError(f"Unsupported deployment mode: {plan.mode}")
-
-
-def _refuse_service_deployment(inventory: Inventory, plan: DeploymentPlan) -> None:
-    denied = "Private Service deployment requires the guarded release plan"
+    if dry_run:
+        return {"status": "planned", "plan": plan.to_dict(), "reloaded": False}
     if tunnel_edge.private_ports(inventory.data, plan.node):
-        raise InventoryError(denied)
-    path = Path(plan.source) / "traefik" / "traefik.yaml"
-    if path.is_file():
-        static = yaml.safe_load(path.read_bytes())
-        if isinstance(static, dict) and any(name.startswith("tailnet-") for name in static.get("entryPoints", {})):
-            raise InventoryError(denied)
-
-
-def _apply_local(plan: DeploymentPlan) -> dict[str, Any]:
+        raise InventoryError(SERVICE_REFUSAL)
     source = Path(plan.source)
-    destination = Path(plan.destination).expanduser().resolve()
-    parent = destination.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    stage = parent / f".{destination.name}.stage-{os.getpid()}"
-    backup = parent / f".{destination.name}.backup-{stamp}"
-    if stage.exists():
-        shutil.rmtree(stage)
-    shutil.copytree(source, stage)
-    _validate_tree(stage, plan.validate_command)
-    had_destination = destination.exists()
     try:
-        if had_destination:
-            destination.rename(backup)
-        stage.rename(destination)
-        if plan.reload_command:
-            subprocess.run(plan.reload_command, cwd=destination, check=True)
-    except Exception:
-        if destination.exists():
-            shutil.rmtree(destination)
-        if backup.exists():
-            backup.rename(destination)
+        refuse_service(source)
+        _validate_tree(source)
+        if digest_tree(source, ordinary=True) != plan.desired_digest:
+            raise PromotionRefused("Rendered deployment changed after planning")
+        if plan.mode == "local":
+            result = promote(plan.destination, plan.current_digest, plan.desired_digest,
+                             lambda stage: shutil.copytree(source, stage), plan.validate_command, plan.reload_command)
+        elif plan.mode == "ssh":
+            result = _apply_ssh(inventory, plan)
+        else:
+            raise InventoryError(f"Unsupported deployment mode: {plan.mode}")
+    except PromotionRefused as exc:
+        raise InventoryError(str(exc)) from exc
+    return {**result, "plan": plan.to_dict()}
+
+
+def _remote(alias: str, operation: str, destination: str, argument: str = "", *, archive=None):
+    helper = Path(__file__).with_name("promotion.py").read_text()
+    command = shlex.join(["python3", "-c", helper, operation, destination, argument])
+    try:
+        result = subprocess.run(["ssh", alias, command], stdin=archive, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 2:
+            raise InventoryError(exc.stderr.strip() or "Remote deployment refused") from exc
         raise
-    return {
-        "status": "applied",
-        "plan": plan.to_dict(),
-        "backup": str(backup) if had_destination else None,
-        "reloaded": bool(plan.reload_command),
-    }
+    try:
+        return json.loads(result.stdout)
+    except ValueError as exc:
+        raise InventoryError("Remote deployment returned an invalid receipt") from exc
 
 
 def _apply_ssh(inventory: Inventory, plan: DeploymentPlan) -> dict[str, Any]:
-    node = inventory.nodes[plan.node]
-    alias = node["connect"]["ssh_alias"]
-    destination = plan.destination
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    remote_stage = f"{destination}.stage-{stamp}"
-    remote_backup = f"{destination}.backup-{stamp}"
-
-    with tempfile.TemporaryDirectory() as temp_dir:
-        archive = Path(temp_dir) / "node.tar.gz"
-        with tarfile.open(archive, "w:gz") as tar:
+    alias = inventory.nodes[plan.node]["connect"]["ssh_alias"]
+    with tempfile.TemporaryFile() as archive:
+        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
             tar.add(plan.source, arcname=".")
-        subprocess.run(["ssh", alias, "mkdir", "-p", remote_stage], check=True)
-        subprocess.run(["scp", str(archive), f"{alias}:{remote_stage}/node.tar.gz"], check=True)
-        subprocess.run(
-            ["ssh", alias, f"cd {shlex.quote(remote_stage)} && tar -xzf node.tar.gz && rm node.tar.gz"], check=True
-        )
-
-    _validate_remote(alias, remote_stage, plan.validate_command)
-    promote = (
-        "set -eu; had_destination=0; "
-        f"if [ -e {shlex.quote(destination)} ]; then "
-        f"mv {shlex.quote(destination)} {shlex.quote(remote_backup)}; had_destination=1; fi; "
-        f"if ! mv {shlex.quote(remote_stage)} {shlex.quote(destination)}; then "
-        f"if [ \"$had_destination\" -eq 1 ] && [ -e {shlex.quote(remote_backup)} ]; then "
-        f"mv {shlex.quote(remote_backup)} {shlex.quote(destination)}; fi; exit 1; fi"
-    )
-    subprocess.run(["ssh", alias, promote], check=True)
-    try:
-        if plan.reload_command:
-            command = "cd " + shlex.quote(destination) + " && " + shlex.join(plan.reload_command)
-            subprocess.run(["ssh", alias, command], check=True)
-    except Exception:
-        rollback = (
-            "set -eu; "
-            f"rm -rf {shlex.quote(destination)}; "
-            f"if [ -e {shlex.quote(remote_backup)} ]; then "
-            f"mv {shlex.quote(remote_backup)} {shlex.quote(destination)}; fi"
-        )
-        subprocess.run(["ssh", alias, rollback], check=False)
-        raise
-    return {
-        "status": "applied",
-        "plan": plan.to_dict(),
-        "backup": remote_backup,
-        "reloaded": bool(plan.reload_command),
-    }
+        archive.seek(0)
+        return _remote(alias, "promote", plan.destination, json.dumps(plan.to_dict()), archive=archive)
 
 
-def _validate_tree(root: Path, command: list[str]) -> None:
+def _validate_tree(root: Path) -> None:
     for yaml_path in root.rglob("*.y*ml"):
         try:
-            yaml.safe_load(yaml_path.read_text())
-        except yaml.YAMLError as exc:
+            parsed = yaml.safe_load(yaml_path.read_text())
+        except (RecursionError, UnicodeError, yaml.YAMLError) as exc:
             raise InventoryError(f"Generated YAML is invalid: {yaml_path}: {exc}") from exc
-    if command:
-        subprocess.run(command, cwd=root, check=True)
-
-
-def _validate_remote(alias: str, root: str, command: list[str]) -> None:
-    if not command:
-        return
-    remote_command = "cd " + shlex.quote(root) + " && " + shlex.join(command)
-    subprocess.run(["ssh", alias, remote_command], check=True)
+        if yaml_path.relative_to(root) == Path("traefik/traefik.yaml"):
+            entries = parsed.get("entryPoints") if isinstance(parsed, dict) else None
+            if not isinstance(entries, dict) or any(
+                not isinstance(name, str) or not isinstance(entry, dict) for name, entry in entries.items()
+            ):
+                raise InventoryError(f"Generated Traefik entryPoints are invalid: {yaml_path}")
 
 
 def _current_digest(node: dict[str, Any], destination: str, mode: str) -> str | None:
-    if mode == "local":
-        path = Path(destination).expanduser()
-        return tree_digest(path) if path.is_dir() else None
-    alias = node.get("connect", {}).get("ssh_alias")
-    if not alias:
-        return None
-    script = (
-        "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); "
-        "files=sorted(x for x in p.rglob('*') if x.is_file()); "
-        "[(h.update(x.relative_to(p).as_posix().encode()),h.update(b'\\0'),"
-        "h.update(x.read_bytes()),h.update(b'\\0')) for x in files]; "
-        "print(h.hexdigest())"
-    )
-    result = subprocess.run(
-        ["ssh", alias, "python3", "-c", script, destination], capture_output=True, text=True, check=False
-    )
-    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+    try:
+        if mode == "local":
+            return digest_tree(destination_path(destination))
+        return _remote(node["connect"]["ssh_alias"], "observe", destination)
+    except PromotionRefused as exc:
+        raise InventoryError(str(exc)) from exc
 
 
 def format_plan(plan: DeploymentPlan) -> str:

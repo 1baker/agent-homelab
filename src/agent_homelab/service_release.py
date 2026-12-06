@@ -18,6 +18,7 @@ import yaml
 from . import tunnel_edge
 from .deploy import build_plan
 from .model import TAILNET_APPS, Inventory, tailnet_targets, validate_inventory
+from .promotion import SERVICE_MARKER, SERVICE_MARKER_BYTES
 from .render import TRAEFIK_IMAGE, RenderError, render_inventory, tree_digest
 from .service_journal import _attempt_store, _directory_identity, _valid_version, journal_write
 from .service_policy import CandidateError, candidate_policy
@@ -270,6 +271,7 @@ def _verify_incumbent_tree(inventory, node_name, candidate, installed, routes):
 
     _require(not any(p.is_symlink() for p in candidate.rglob("*")), "SERVICE_INCUMBENT_TREE_DRIFT")
     proposed = {p.relative_to(candidate): p.read_bytes() for p in candidate.rglob("*") if p.is_file()}
+    _require(proposed.pop(Path(SERVICE_MARKER), None) == SERVICE_MARKER_BYTES, "SERVICE_ARTIFACT_UNQUALIFIED")
     auth_path = Path("authelia/access_control.yml")
     auth = yaml.safe_load(proposed[auth_path])
     _require(auth == {"access_control": {"default_policy": "deny",
@@ -399,6 +401,8 @@ class ExclusiveSession(Protocol):
     this authority, including host membership, policy version, and the fence.
     Snapshot equality and a policy-only If-Match are insufficient. A session
     context ending must not drop the authority after a write or uncertainty.
+    A tree replacement also holds the shared destination promotion lock and
+    preserves the protected artifact marker until the verified withdrawal.
     """
 
     def proof(self) -> AuthorityProof: ...
