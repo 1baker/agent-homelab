@@ -128,7 +128,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "render":
             boundary = release_boundary.ordinary_inputs(args)
             inventory = load_inventory(args.inventory)
-            print(json.dumps(render_inventory(inventory, args.output), indent=2, sort_keys=True))
+            previous_umask = os.umask(0o077) if boundary is not None else None
+            try:
+                result = render_inventory(inventory, args.output)
+            finally:
+                if previous_umask is not None:
+                    os.umask(previous_umask)
+            print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         if args.command == "plan":
             boundary = release_boundary.ordinary_inputs(args)

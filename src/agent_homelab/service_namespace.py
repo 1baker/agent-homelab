@@ -217,6 +217,11 @@ class Namespace:
         with self.generation(token) as fd:
             return self._digest_fd(fd)
 
+    def read_generation(self, fd):
+        """Read the identity and bytes from a descriptor retained under custody."""
+        self.verify()
+        return _identity(fd), self._digest_fd(fd)
+
     @contextmanager
     def verified_generation(self, token, expected_sha256):
         with self.generation(token) as fd:

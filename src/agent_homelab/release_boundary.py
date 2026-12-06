@@ -82,25 +82,31 @@ class BoundaryPair:
     service: ReleaseBoundary
 
 
-def _qualified_bindings():
-    """Read the fixed operator-owned policy, or recognize an ordinary-only installation."""
+def _read_policy():
+    """Read the fixed operator-owned policy. An absent policy grants no mode."""
     for part in reversed(BINDING.parents):
         try:
             info = part.lstat()
         except FileNotFoundError:
-            return None
+            raise PolicyError("RELEASE_BOUNDARY_REQUIRED") from None
         _require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022)
     try:
         fd = os.open(BINDING, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return None
+        raise PolicyError("RELEASE_BOUNDARY_REQUIRED") from None
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         _require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
                  and stat.S_IMODE(info.st_mode) == 0o644)
         payload = stream.read(8193)
     _require(len(payload) <= 8192)
-    data = parse_private_json(payload)
+    return parse_private_json(payload)
+
+
+def _qualified_bindings():
+    data = _read_policy()
+    if data == {"mode": "ordinary-only"}:
+        return None
     _require(set(data) == {"ordinary", "service"})
     bindings = []
     for role in ("ordinary", "service"):

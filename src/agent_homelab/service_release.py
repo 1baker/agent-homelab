@@ -186,6 +186,13 @@ def _stages(baseline: dict, evidence: dict, candidate: str) -> list[dict]:
     return states
 
 
+def _valid_tree_identity(identity, *, present):
+    if not present:
+        return identity is None
+    return (isinstance(identity, dict) and set(identity) == {"device", "inode", "mount"}
+            and all(type(value) is int and value >= 0 for value in identity.values()))
+
+
 def prepare_services(
     bundle: dict, baseline: dict, approval: dict, *, rendered_dir: Path, state_dir: Path,
 ) -> dict:
@@ -204,10 +211,11 @@ def prepare_services(
         preimage = deepcopy(baseline)
         readback = preimage.pop("readback")
         _require(
-            set(readback) == {"generation", "policy_etag", "instance", "tree_generation"}
+            set(readback) == {"generation", "policy_etag", "instance", "tree_generation", "tree_identity"}
             and _valid_version(_digest(preimage), readback["generation"])
             and isinstance(readback["instance"], str) and bool(readback["instance"])
-            and ((readback["tree_generation"] is None) == (preimage["traefik"]["installed_sha256"] is None)),
+            and ((readback["tree_generation"] is None) == (preimage["traefik"]["installed_sha256"] is None))
+            and _valid_tree_identity(readback["tree_identity"], present=readback["tree_generation"] is not None),
             "SERVICE_BASELINE_VERSION_UNQUALIFIED",
         )
         _if_match(readback["policy_etag"])
@@ -242,6 +250,7 @@ class Observation:
     policy_etag: str
     instance: str
     tree_generation: str | None
+    tree_identity: dict[str, int] | None
 
 
 @dataclass(frozen=True)
@@ -278,7 +287,9 @@ class ExclusiveSession(Protocol):
     def target_host(self) -> str: ...
     def incumbent_witness(self) -> tuple[dict, int]: ...
     def clock_seconds(self) -> int: ...
-    def read(self) -> Observation: ...
+    # With a held descriptor, attest the effective runtime object's identity
+    # independently and bind it to the launch. Never echo the expected identity.
+    def read(self, *, tree_fd: int | None = None) -> Observation: ...
     def windows_routes(self, observation: Observation) -> dict: ...
     def access_readback(self, observation: Observation) -> dict: ...
     def replace(self, action: str, before: Observation, desired: dict, *,
@@ -317,6 +328,7 @@ def _observe(session: ExclusiveSession, expected: dict, version: dict) -> Observ
         isinstance(current, Observation) and current.state == expected
         and current.generation == version["generation"] and current.policy_etag == version["policy_etag"]
         and current.instance == version["instance"] and current.tree_generation == version["tree_generation"]
+        and current.tree_identity == version["tree_identity"]
         and _valid_version(_digest(current.state), current.generation),
         "SERVICE_READBACK_DRIFT",
     )
@@ -343,11 +355,20 @@ def _held_release(plan, authority, digest):
             yield session, namespace, store
 
 
-def _verify_service_tree(namespace, observation):
+def _verify_service_tree(namespace, observation, *, tree_fd=None):
     current = namespace.current()
     _require(current == observation.tree_generation, "SERVICE_GENERATION_DRIFT")
-    installed = namespace.generation_digest(current) if current else None
-    _require(installed == observation.state["traefik"]["installed_sha256"], "SERVICE_GENERATION_DRIFT")
+    expected_sha256 = observation.state["traefik"]["installed_sha256"]
+    if tree_fd is not None:
+        identity, actual_sha256 = namespace.read_generation(tree_fd)
+        _require(observation.tree_identity == identity and actual_sha256 == expected_sha256,
+                 "SERVICE_GENERATION_DRIFT")
+    elif current is not None:
+        with namespace.verified_generation(current, expected_sha256) as fd:
+            identity, _ = namespace.read_generation(fd)
+            _require(observation.tree_identity == identity, "SERVICE_GENERATION_DRIFT")
+    else:
+        _require(observation.tree_identity is None and expected_sha256 is None, "SERVICE_GENERATION_DRIFT")
 
 
 def _release_prerequisites(session, plan, observation, action):
@@ -393,7 +414,10 @@ def _transition(session, namespace, plan, store, fence, name, action, current, d
     elif action == "undo-recreate":
         next_tree = plan["readback"]["tree_generation"]
         if next_tree is not None:
-            _require(namespace.generation_digest(next_tree) == tree_sha256, "SERVICE_ROLLBACK_PREIMAGE_MISMATCH")
+            with namespace.generation(next_tree) as fd:
+                identity, digest = namespace.read_generation(fd)
+                _require(identity == plan["readback"]["tree_identity"] and digest == tree_sha256,
+                         "SERVICE_ROLLBACK_PREIMAGE_MISMATCH")
 
     def write(operation_id):
         _require(_proof(session, plan["binding"]) == fence, "SERVICE_AUTHORITY_CHANGED")
@@ -404,38 +428,41 @@ def _transition(session, namespace, plan, store, fence, name, action, current, d
         if action == "recreate":
             files = {name: body.encode() for name, body in plan["artifact"].items()}
             expected_tree = namespace.stage(operation_id, files)
-        if action.endswith("recreate") and expected_tree is not None:
+        if expected_tree is not None:
             generation = namespace.verified_generation(expected_tree, tree_sha256)
         else:
             generation = nullcontext()
         with generation as tree_fd:
+            if action == "undo-recreate" and tree_fd is not None:
+                identity, _ = namespace.read_generation(tree_fd)
+                _require(identity == plan["readback"]["tree_identity"], "SERVICE_ROLLBACK_PREIMAGE_MISMATCH")
             proof = session.replace(
                 action, current, deepcopy(desired), operation_id=operation_id, fence=fence, namespace=namespace,
                 tree_generation=expected_tree, tree_fd=tree_fd, tree_sha256=tree_sha256,
             )
-        _require(
-            isinstance(proof, WriteProof) and proof.operation_id == operation_id
-            and proof.previous_generation == current.generation and proof.generation != current.generation
-            and _valid_version(_digest(desired), proof.generation),
-            "SERVICE_WRITE_LINEAGE_UNQUALIFIED",
-        )
-        applied = session.read()
-        _if_match(proof.policy_etag)
-        _require(
-            isinstance(applied, Observation) and applied.state == desired and applied.generation == proof.generation
-            and applied.policy_etag == proof.policy_etag and isinstance(applied.instance, str)
-            and bool(applied.instance)
-            and ((applied.instance != current.instance) == action.endswith("recreate"))
-            and ((applied.policy_etag != current.policy_etag) == (current.state["policy"] != desired["policy"]))
-            and _proof(session, plan["binding"]) == fence,
-            "SERVICE_WRITE_READBACK_MISMATCH",
-        )
-        _verify_service_tree(namespace, applied)
-        _verify_incumbent(session, plan)
-        _require(applied.tree_generation == expected_tree, "SERVICE_GENERATION_DRIFT")
-        return {"tree_generation": applied.tree_generation, "applied_etag": _digest(applied.state),
-                "applied_generation": applied.generation, "policy_etag": applied.policy_etag,
-                "instance": applied.instance}
+            _require(
+                isinstance(proof, WriteProof) and proof.operation_id == operation_id
+                and proof.previous_generation == current.generation and proof.generation != current.generation
+                and _valid_version(_digest(desired), proof.generation),
+                "SERVICE_WRITE_LINEAGE_UNQUALIFIED",
+            )
+            applied = session.read(tree_fd=tree_fd)
+            _if_match(proof.policy_etag)
+            _require(
+                isinstance(applied, Observation) and applied.state == desired and applied.generation == proof.generation
+                and applied.policy_etag == proof.policy_etag and isinstance(applied.instance, str)
+                and bool(applied.instance)
+                and ((applied.instance != current.instance) == action.endswith("recreate"))
+                and ((applied.policy_etag != current.policy_etag) == (current.state["policy"] != desired["policy"]))
+                and _proof(session, plan["binding"]) == fence,
+                "SERVICE_WRITE_READBACK_MISMATCH",
+            )
+            _verify_service_tree(namespace, applied, tree_fd=tree_fd)
+            _verify_incumbent(session, plan)
+            _require(applied.tree_generation == expected_tree, "SERVICE_GENERATION_DRIFT")
+            return {"tree_generation": applied.tree_generation, "applied_etag": _digest(applied.state),
+                    "applied_generation": applied.generation, "policy_etag": applied.policy_etag,
+                    "instance": applied.instance, "tree_identity": applied.tree_identity}
 
     receipt = journal_write(store, name, {
         "action": action, "fence": fence.serial, "prior_generation": current.generation,
@@ -460,7 +487,8 @@ def _transition(session, namespace, plan, store, fence, name, action, current, d
 
 def _applied_version(receipt: dict) -> dict:
     return {"generation": receipt["applied_generation"], "policy_etag": receipt["policy_etag"],
-            "instance": receipt["instance"], "tree_generation": receipt["tree_generation"]}
+            "instance": receipt["instance"], "tree_generation": receipt["tree_generation"],
+            "tree_identity": receipt["tree_identity"]}
 
 
 def recover_receipts(

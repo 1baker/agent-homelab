@@ -43,6 +43,7 @@ POLICY = '{\n // incumbent access\n "grants": [{"src":["*"],"dst":["192.0.2.50"]
 def save_inventory(tmp_path, example):
     path = tmp_path / "inventory.yaml"
     path.write_text(yaml.safe_dump(example))
+    path.chmod(0o600)
     return load_inventory(path)
 
 
@@ -98,7 +99,7 @@ def saved(example, tmp_path, tmp_path_factory):
     return {
         "tailnet": "tailnet-owner",
         "readback": {"generation": "generation-0", "policy_etag": '"policy-0"', "instance": "traefik-0",
-                     "tree_generation": None},
+                     "tree_generation": None, "tree_identity": None},
         "policy": POLICY,
         "windows": {
             "node": {"id": NODE, "tags": ["tag:incumbent"], "version": "1.94.0", "https_dns": True},
@@ -182,7 +183,9 @@ class FakeAuthority:
     def clock_seconds(self):
         return self.now
 
-    def read(self):
+    def read(self, *, tree_fd=None):
+        if tree_fd is not None:
+            assert os.path.isdir(f"/proc/self/fd/{tree_fd}")
         if self.during_read is not None:
             self.during_read()
         return deepcopy(self.observation)
@@ -235,7 +238,8 @@ class FakeAuthority:
         n = self.confirmed_writes
         version = before.policy_etag if before.state["policy"] == desired["policy"] else f'"policy-{n}"'
         instance = f"traefik-{n}" if action.endswith("recreate") else before.instance
-        self.observation = Observation(deepcopy(desired), f"generation-{n}", version, instance, tree)
+        identity = namespace.read_generation(tree_fd)[0] if tree_fd is not None else None
+        self.observation = Observation(deepcopy(desired), f"generation-{n}", version, instance, tree, identity)
         if action == self.drift_after:
             self.observation.state["windows"]["node_handlers"] = {}
         prior = before.generation if action != self.proof_fail else "incorrect-preimage"
@@ -628,7 +632,9 @@ def test_ordinary_cli_apply_and_automatic_rollback_ignore_service_tree(tmp_path,
         deny_tree_access(patch, service)
         patch.setattr("agent_homelab.deploy.subprocess.run", fail_reload)
         assert main(["render", "--inventory", str(inventory.path), "--output", str(render_path)]) == 0
-        (render_path / "nodes" / "edge" / "fixture-change").write_text("new")
+        changed = render_path / "nodes" / "edge" / "fixture-change"
+        changed.write_text("new")
+        changed.chmod(0o600)
         args = ["--inventory", str(inventory.path), "--rendered", str(render_path), "--node", "edge"]
         assert main(["plan", *args]) == 0
         with pytest.raises(subprocess.CalledProcessError):
@@ -856,19 +862,28 @@ def test_modified_staging_bytes_refused_before_effect(transaction, monkeypatch):
     assert not (Path(plan["baseline"]["namespace"]["parent"]) / "active-generation").exists()
 
 
-def test_modified_retained_preimage_refused_before_rollback(tmp_path, example, saved):
+@pytest.mark.parametrize("damage", ["bytes", "identity"])
+def test_modified_retained_preimage_refused_before_rollback(tmp_path, example, saved, damage):
     operation = "1" * 32
     with hold_namespace(saved["namespace"]) as namespace:
         existing = namespace.stage(operation, {"compose.yaml": b"previous private config"})
         previous_digest = namespace.generation_digest(existing)
         with namespace.generation(existing) as tree_fd:
+            identity, _ = namespace.read_generation(tree_fd)
             namespace.activate(existing, operation, expected=None, expected_sha256=previous_digest, tree_fd=tree_fd)
     saved["readback"]["tree_generation"] = existing
+    saved["readback"]["tree_identity"] = identity
     saved["traefik"] = {"installed_sha256": previous_digest, "runtime": {}}
     plan = prepare(tmp_path, example, saved)
     authority, digest = FakeAuthority(plan), _digest(plan)
     receipts = advance(plan, authority, digest, 1)
-    (Path(saved["namespace"]["parent"]) / existing / "compose.yaml").write_bytes(b"tampered preimage")
+    root = Path(saved["namespace"]["parent"])
+    if damage == "bytes":
+        (root / existing / "compose.yaml").write_bytes(b"tampered preimage")
+    else:
+        (root / existing).rename(root / "retired-preimage")
+        with hold_namespace(saved["namespace"]) as namespace:
+            assert namespace.stage(operation, {"compose.yaml": b"previous private config"}) == existing
     with pytest.raises(PolicyError, match="SERVICE_ROLLBACK_PREIMAGE_MISMATCH"):
         rollback_next(plan, authority, receipts, [], approved_sha256=digest)
     assert authority.effects == ["recreate"]
@@ -923,3 +938,73 @@ def test_imported_plan_cannot_point_journal_at_incumbent(transaction, monkeypatc
         assert main(["service-release", "deploy", "--plan", str(source), "--approved-sha256", _digest(plan),
                      "--receipt", str(directory / "receipt.json")]) == 2
     assert authority.effects == []
+
+
+@pytest.mark.parametrize("command", ["render", "plan", "apply"])
+def test_ordinary_refuses_missing_policy_before_opening_operands(saved, monkeypatch, command, capsys):
+    artifact = Path(saved["namespace"]["parent"])
+    monkeypatch.setattr(release_boundary, "BINDING", Path("/etc/agent-homelab-fake-missing/release-boundary.json"))
+    with monkeypatch.context() as patch:
+        deny_tree_access(patch, artifact)
+        args = ["--output", str(artifact)] if command == "render" else ["--rendered", str(artifact), "--node", "edge"]
+        assert main([command, "--inventory", str(artifact / "fixture"), *args]) == 2
+    assert "RELEASE_BOUNDARY_REQUIRED" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("action", ["deploy", "rollback", "recover"])
+@pytest.mark.parametrize("changed_role", ["ordinary", "service"])
+def test_service_rechecks_imported_plan_against_refreshed_targets(transaction, monkeypatch, tmp_path,
+                                                                  action, changed_role, capsys):
+    plan, authority, digest = transaction
+    baseline = plan["baseline"]
+    fake_service_boundary(monkeypatch, tmp_path, baseline)
+    pair = release_boundary.current("service")
+    role = getattr(pair, changed_role)
+    moved = replace(pair, **{changed_role: replace(role, target=role.target.with_name("other-target"))})
+    bindings = iter((pair, moved))
+    monkeypatch.setattr(release_boundary, "current", lambda _: next(bindings))
+    directory = tmp_path / "state"
+    plan_file = directory / "plan.json"
+    plan_file.touch(mode=0o600)
+    plan_file.write_bytes(_json(plan))
+    receipt = directory / "receipt.json"
+    original = service_cli.run
+    monkeypatch.setattr(service_cli, "run", lambda args: original(args, authority=authority))
+    args = ["--plan", str(plan_file), "--approved-sha256", digest, "--receipt", str(receipt)]
+    assert main(["service-release", action, *args]) == 2
+    assert "RELEASE_WRONG_DESTINATION" in capsys.readouterr().err
+    assert not receipt.exists() and not authority.effects
+    assert list(Path(baseline["namespace"]["parent"]).iterdir()) == [
+        Path(baseline["namespace"]["parent"]) / "release.lock",
+    ]
+
+
+def test_byte_identical_runtime_object_is_not_the_held_generation(transaction, monkeypatch):
+    plan, authority, digest = transaction
+    effect, read = authority.replace, authority.read
+    reported = None
+
+    def launch_with_wrong_object(*args, **kwargs):
+        nonlocal reported
+        namespace = kwargs["namespace"]
+        files = {path: body.encode() for path, body in plan["artifact"].items()}
+        duplicate = namespace.stage("a" * 32, files)
+        with namespace.generation(duplicate) as fd:
+            reported, duplicate_digest = namespace.read_generation(fd)
+        assert duplicate_digest == kwargs["tree_sha256"]
+        return effect(*args, **kwargs)
+
+    def attest(*, tree_fd=None):
+        observed = read(tree_fd=tree_fd)
+        if tree_fd is not None:
+            assert reported != observed.tree_identity
+            return replace(observed, tree_identity=reported)
+        return observed
+
+    monkeypatch.setattr(authority, "replace", launch_with_wrong_object)
+    monkeypatch.setattr(authority, "read", attest)
+    with pytest.raises(PolicyError, match="SERVICE_WRITE_UNCERTAIN"):
+        apply_next(plan, authority, [], approved_sha256=digest)
+    with pytest.raises(PolicyError, match="SERVICE_ATTEMPT_HELD"):
+        recover_receipts(plan, authority, approved_sha256=digest)
+    assert authority.effects == ["recreate"]

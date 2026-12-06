@@ -88,6 +88,12 @@ def _check_targets(baseline, pair):
         raise PolicyError("RELEASE_WRONG_DESTINATION")
 
 
+def _admit_plan(args, plan, pair):
+    pair.service.side_inputs(args)
+    _check_targets(plan["baseline"], pair)
+    pair.service.operand(plan["transaction_directory"]["path"])
+
+
 def _execute(args: argparse.Namespace, authority: ReleaseAuthority, pair: release_boundary.BoundaryPair) -> None:
     payload = _read(args.plan)
     digest = args.approved_sha256
@@ -95,8 +101,7 @@ def _execute(args: argparse.Namespace, authority: ReleaseAuthority, pair: releas
         raise PolicyError("SERVICE_PLAN_HASH_MISMATCH")
     plan = parse_private_json(payload)
     baseline = plan["baseline"]
-    _check_targets(baseline, pair)
-    pair.service.operand(plan["transaction_directory"]["path"])
+    _admit_plan(args, plan, pair)
     check_separate_paths(args.receipt, baseline["incumbent"]["root"])
     check_separate_paths(args.receipt, baseline["namespace"]["parent"])
     receipt = _path(args.receipt)
@@ -104,6 +109,7 @@ def _execute(args: argparse.Namespace, authority: ReleaseAuthority, pair: releas
     if receipt.exists():
         raise PolicyError("PRIVATE_FILE_CREATE_REFUSED")
     if args.service_action == "recover":
+        _admit_plan(args, plan, release_boundary.current("service"))
         applied, undone = recover_receipts(plan, authority, approved_sha256=digest)
         _private_write(receipt, _json({"applied": applied, "undone": undone}))
         return
@@ -115,8 +121,7 @@ def _execute(args: argparse.Namespace, authority: ReleaseAuthority, pair: releas
         raise PolicyError("SERVICE_PROGRESS_UNQUALIFIED")
     applied, undone = progress["applied"], progress["undone"]
     try:
-        pair = release_boundary.current("service")
-        pair.service.side_inputs(args)
+        _admit_plan(args, plan, release_boundary.current("service"))
         if args.service_action == "deploy":
             if undone:
                 raise PolicyError("SERVICE_ROLLBACK_STARTED")

@@ -186,9 +186,10 @@ workspaces. Each record carries its `uid`, absolute `workspace`, exact
 and mount ID). The ordinary deploy target is local when this binding is
 active. The Service CLI checks its private inputs, outputs and journal before
 opening them. Each executor must have exclusive access to its own workspace.
-An ordinary-only installation can continue using the ordinary commands
-without the split binding. Provisioning either executor or the binding is a
-separate operational step.
+An ordinary-only installation uses the same protected policy path with the
+single setting `"mode": "ordinary-only"`. A missing or invalid policy
+refuses render, plan and apply before accessing any operand. Provisioning
+the policy and either split executor is a separate operational step.
 
 The renderer freezes artifacts from the bytes it writes. The release
 controller verifies the staged candidate or retained preimage through a

@@ -5,10 +5,12 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agent_homelab import release_boundary
 from agent_homelab.cli import main
 
 
-def test_init_validate_render_and_service_upsert(tmp_path: Path) -> None:
+def test_init_validate_render_and_service_upsert(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(release_boundary, "_read_policy", lambda: {"mode": "ordinary-only"})
     inventory = tmp_path / "homelab.yaml"
     rendered = tmp_path / "rendered"
     assert main(["init", str(inventory), "--topology", "relay"]) == 0
