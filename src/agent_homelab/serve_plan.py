@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
+import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
 from itertools import combinations
 from pathlib import Path
+from secrets import compare_digest, token_hex
 from typing import Protocol
 from uuid import uuid4
 
@@ -15,13 +19,11 @@ from .model import Inventory, edge_mode
 from .render import RenderError, _check_safety
 from .serve_grant import CandidateError, parse_private_json, render_serve_grant
 from .tailscale_policy import (
+    MAX_BODY,
     PolicyError,
     _directory,
     _if_match,
     _json,
-    _private_read,
-    _private_write,
-    _replace_receipt,
     _sha,
 )
 
@@ -45,6 +47,7 @@ def _addresses(values: list[str]) -> tuple:
 
 def _service_routes(
     inventory: Inventory, node: str, hostname: str, service_name: str, rendered: dict, units: dict,
+    proxy_ports: set[int], terminal_owners: dict[int, set[str]],
 ) -> dict:
     service = inventory.services.get(service_name, {})
     public = service.get("public", {})
@@ -111,7 +114,7 @@ def _service_routes(
         middleware = {name: rendered.get("middlewares", {}).get(name) for name in router.get("middlewares", ())}
         if any(value is None for value in middleware.values()):
             raise PolicyError("SERVE_OPAQUE_ROUTE")
-        terminal = _named_terminal(service_name, upstream, edge, units)
+        terminal = _named_terminal(service_name, upstream, edge, units, proxy_ports, terminal_owners)
         routes[name] = {
             "router": router, "backend": backend, "upstream": upstream, "middlewares": middleware,
             "terminal": terminal,
@@ -119,9 +122,14 @@ def _service_routes(
     return {"service": service_name, "entrypoint": entrypoint, "origin_port": port, "routes": routes}
 
 
-def _named_terminal(service: str, upstream: dict, edge: dict, units: dict) -> dict:
+def _named_terminal(
+    service: str, upstream: dict, edge: dict, units: dict, proxy_ports: set[int], terminal_owners: dict[int, set[str]],
+) -> dict:
     bridge = upstream["bridge"]
-    if bridge.get("terminal_service") != service or bridge.get("requires_unit"):
+    if (
+        bridge.get("terminal_service") != service or bridge.get("requires_unit")
+        or upstream["port"] in proxy_ports or terminal_owners.get(upstream["port"]) != {service}
+    ):
         raise PolicyError("SERVE_TERMINAL_UNQUALIFIED")
     name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
     socket = units.get(f"{name}.socket", "").splitlines()
@@ -160,7 +168,25 @@ def inspect_serve(inventory: Inventory) -> dict:
         raise PolicyError("SERVE_RENDER_UNSAFE") from None
     rendered = dynamic["http"]
     units = tunnel_edge.bridge_units(inventory.data, node)
-    routes = [_service_routes(inventory, node, hostname, name, rendered, units) for name in sorted(inputs["services"])]
+    # Include every emitted listener, not just the three chosen Serve origins.
+    proxy_ports = {int(entry["address"].rpartition(":")[2]) for entry in static["entryPoints"].values()}
+    proxy_ports.update(
+        int(line.rpartition(":")[2]) for name, unit in units.items() if name.endswith(".socket")
+        for line in unit.splitlines() if line.startswith("ListenStream=")
+    )
+    terminal_owners: dict[int, set[str]] = {}
+    for name, service in inventory.services.items():
+        upstreams = [service["upstream"], *(route["upstream"] for route in service.get("path_routes", ()))]
+        oauth = service.get("public", {}).get("oauth_mcp")
+        if oauth:
+            upstreams.append(oauth["upstream"])
+        for upstream in upstreams:
+            if upstream["node"] == node and upstream["host"] == "127.0.0.1":
+                terminal_owners.setdefault(upstream["port"], set()).add(name)
+    routes = [
+        _service_routes(inventory, node, hostname, name, rendered, units, proxy_ports, terminal_owners)
+        for name in sorted(inputs["services"])
+    ]
     if len({route["origin_port"] for route in routes}) != 3:
         raise PolicyError("SERVE_SHARED_OR_AMBIGUOUS_ORIGIN")
     lower, upper = inputs["port_range"]
@@ -270,35 +296,104 @@ def _directory_identity(value: Path) -> dict:
     return {"path": str(path), "device": info.st_dev, "inode": info.st_ino}
 
 
-def _attempt_file(plan: dict, digest: str, action: str) -> Path:
+class _AttemptStore:
+    """Keep journal operations on the descriptor for the approved directory."""
+
+    def __init__(self, descriptor: int, identity: dict, digest: str):
+        self.fd = descriptor
+        self.identity = identity
+        self.digest = digest
+
+    def verify(self) -> None:
+        try:
+            if _directory_identity(Path(self.identity["path"])) != self.identity:
+                raise PolicyError("SERVE_ATTEMPT_DIRECTORY_DRIFT")
+        except (OSError, PolicyError):
+            raise PolicyError("SERVE_ATTEMPT_DIRECTORY_DRIFT") from None
+
+    def _name(self, action: str, kind: str) -> str:
+        return f"{self.digest}.{action}.{kind}.json"
+
+    def started(self, action: str) -> bool:
+        try:
+            os.stat(self._name(action, "attempt"), dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def write(self, action: str, kind: str, data: dict) -> None:
+        self.verify()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        descriptor = os.open(self._name(action, kind), flags, 0o600, dir_fd=self.fd)
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(_json(data))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.fsync(self.fd)
+        self.verify()
+
+    def confirmed(self, action: str, supplied: dict | None) -> dict:
+        try:
+            self.verify()
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            descriptor = os.open(self._name(action, "receipt"), flags, dir_fd=self.fd)
+            with os.fdopen(descriptor, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                    raise PolicyError("SERVE_ATTEMPT_HELD")
+                payload = stream.read(MAX_BODY + 1)
+            if len(payload) > MAX_BODY:
+                raise PolicyError("SERVE_ATTEMPT_HELD")
+            record = parse_private_json(payload)
+            stored_key_hash = record.pop("receipt_key_sha256")
+            if (
+                not isinstance(supplied, dict) or not isinstance(supplied.get("receipt_key"), str)
+                or not compare_digest(stored_key_hash, _sha(supplied["receipt_key"].encode()))
+                or {**record, "receipt_key": supplied["receipt_key"]} != supplied
+                or record.get("plan_sha256") != self.digest or not self.started(action)
+                or not _valid_version(record.get("applied_etag"), record.get("applied_generation"))
+            ):
+                raise PolicyError("SERVE_ATTEMPT_HELD")
+            self.verify()
+            return supplied
+        except (CandidateError, KeyError, OSError, PolicyError, TypeError):
+            raise PolicyError("SERVE_ATTEMPT_HELD") from None
+
+
+@contextmanager
+def _attempt_store(plan: dict, digest: str):
     identity = plan["transaction_directory"]
     path = Path(identity["path"])
-    if _directory_identity(path) != identity:
-        raise PolicyError("SERVE_ATTEMPT_DIRECTORY_DRIFT")
-    return path / f"{digest}.{action}.json"
-
-
-def _confirmed(path: Path, digest: str) -> dict:
     try:
-        record = parse_private_json(_private_read(path))
-    except (CandidateError, PolicyError):
-        raise PolicyError("SERVE_ATTEMPT_HELD") from None
-    if (
-        record.get("status") != "confirmed" or record.get("plan_sha256") != digest
-        or not _valid_version(record.get("applied_etag"), record.get("applied_generation"))
-    ):
-        raise PolicyError("SERVE_ATTEMPT_HELD")
-    return record
+        fd = os.open(_directory(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise PolicyError("SERVE_ATTEMPT_DIRECTORY_DRIFT") from None
+    try:
+        info = os.fstat(fd)
+        if (
+            info.st_dev != identity["device"] or info.st_ino != identity["inode"]
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise PolicyError("SERVE_ATTEMPT_DIRECTORY_DRIFT")
+        store = _AttemptStore(fd, identity, digest)
+        store.verify()
+        yield store
+    finally:
+        os.close(fd)
 
 
 def _replace_once(
-    transport: ServeTransport, prior: ServeState, desired: dict, path: Path, digest: str,
+    transport: ServeTransport, prior: ServeState, desired: dict, store: _AttemptStore, action: str,
 ) -> dict:
     operation_id = uuid4().hex
-    claim = {"status": "held", "plan_sha256": digest, "operation_id": operation_id,
+    claim = {"plan_sha256": store.digest, "operation_id": operation_id,
              "prior_etag": prior.etag, "prior_generation": prior.generation}
-    # Exclusive, fsynced admission precedes the call. A held attempt is never replayed.
-    _private_write(path, _json(claim))
+    try:
+        store.write(action, "attempt", claim)
+    except OSError:
+        raise PolicyError("SERVE_ATTEMPT_HELD") from None
     try:
         proof = transport.replace(desired, if_match=prior.etag, if_generation=prior.generation,
                                   operation_id=operation_id)
@@ -313,9 +408,12 @@ def _replace_once(
             or current.configuration != desired or current.etag != proof.etag or current.generation != proof.generation
         ):
             raise PolicyError("SERVE_READBACK_MISMATCH")
-        receipt = {**claim, "status": "confirmed", "applied_etag": proof.etag, "applied_generation": proof.generation}
-        _replace_receipt(path, receipt)
-        return receipt
+        receipt = {**claim, "applied_etag": proof.etag, "applied_generation": proof.generation}
+        # A file visible after failed fsync cannot authorize rollback. The caller gets
+        # the secret only once the receipt is durable and path identity still matches.
+        key = token_hex(32)
+        store.write(action, "receipt", {**receipt, "receipt_key_sha256": _sha(key.encode())})
+        return {**receipt, "receipt_key": key}
     except (OSError, PolicyError):
         raise PolicyError("SERVE_WRITE_UNCERTAIN") from None
 
@@ -329,7 +427,7 @@ def _matches_receipt(current: ServeState, configuration: dict, receipt: dict) ->
 
 def apply_serve(
     plan: dict, transport: ServeTransport, *, approved_sha256: str, installed_policy: bytes,
-    installed_rendered_sha256: str,
+    installed_rendered_sha256: str, prior_receipt: dict | None = None,
 ) -> dict:
     """Apply an exact reviewed plan through an authorized, node-bound transport."""
     evidence = plan["evidence"]
@@ -338,34 +436,35 @@ def apply_serve(
         or installed_rendered_sha256 != evidence["rendered_sha256"]
     ):
         raise PolicyError("SERVE_PLAN_STALE")
-    path = _attempt_file(plan, approved_sha256, "apply")
-    current = transport.read()
-    _on_reviewed_node(current, evidence)
-    if path.exists():
-        receipt = _confirmed(path, approved_sha256)
-        if _matches_receipt(current, evidence["serve"], receipt):
-            return receipt
-        raise PolicyError("SERVE_ATTEMPT_HELD")
-    _no_foreign_serve(current)
-    if (
-        current.configuration != plan["baseline_serve"] or current.etag != plan["baseline_serve_etag"]
-        or current.generation != plan["baseline_serve_generation"]
-    ):
-        raise PolicyError("SERVE_PLAN_STALE")
-    return _replace_once(transport, current, evidence["serve"], path, approved_sha256)
+    with _attempt_store(plan, approved_sha256) as store:
+        current = transport.read()
+        store.verify()
+        _on_reviewed_node(current, evidence)
+        if store.started("apply"):
+            receipt = store.confirmed("apply", prior_receipt)
+            if _matches_receipt(current, evidence["serve"], receipt):
+                return receipt
+            raise PolicyError("SERVE_ATTEMPT_HELD")
+        _no_foreign_serve(current)
+        if (
+            current.configuration != plan["baseline_serve"] or current.etag != plan["baseline_serve_etag"]
+            or current.generation != plan["baseline_serve_generation"]
+        ):
+            raise PolicyError("SERVE_PLAN_STALE")
+        return _replace_once(transport, current, evidence["serve"], store, "apply")
 
 
 def rollback_serve(plan: dict, receipt: dict, transport: ServeTransport, *, approved_sha256: str) -> None:
     """Restore only the saved state of a confirmed, unchanged application."""
-    if approved_sha256 != _sha(_json(plan)) or receipt != _confirmed(
-        _attempt_file(plan, approved_sha256, "apply"), approved_sha256,
-    ):
+    if approved_sha256 != _sha(_json(plan)):
         raise PolicyError("SERVE_RECEIPT_MISMATCH")
-    path = _attempt_file(plan, approved_sha256, "rollback")
-    if path.exists():
-        raise PolicyError("SERVE_ATTEMPT_HELD")
-    current = transport.read()
-    _on_reviewed_node(current, plan["evidence"])
-    if plan["baseline_serve"] or not _matches_receipt(current, plan["evidence"]["serve"], receipt):
-        raise PolicyError("SERVE_ROLLBACK_STALE")
-    _replace_once(transport, current, plan["baseline_serve"], path, approved_sha256)
+    with _attempt_store(plan, approved_sha256) as store:
+        store.confirmed("apply", receipt)
+        if store.started("rollback"):
+            raise PolicyError("SERVE_ATTEMPT_HELD")
+        current = transport.read()
+        store.verify()
+        _on_reviewed_node(current, plan["evidence"])
+        if plan["baseline_serve"] or not _matches_receipt(current, plan["evidence"]["serve"], receipt):
+            raise PolicyError("SERVE_ROLLBACK_STALE")
+        _replace_once(transport, current, plan["baseline_serve"], store, "rollback")

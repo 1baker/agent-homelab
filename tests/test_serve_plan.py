@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from copy import deepcopy
 from dataclasses import replace
 from ipaddress import ip_network
@@ -222,7 +224,9 @@ class FakeTransport:
 @pytest.fixture
 def transaction(example, tmp_path):
     inv = inventory(tmp_path, example)
-    plan, candidate = prepare_serve(inv, approval(inv), baseline(), POLICY, '"fixture"', state_dir=tmp_path)
+    journal = tmp_path / "journal"
+    journal.mkdir(mode=0o700)
+    plan, candidate = prepare_serve(inv, approval(inv), baseline(), POLICY, '"fixture"', state_dir=journal)
     keys = {"approved_sha256": _sha(_json(plan)), "installed_policy": candidate,
             "installed_rendered_sha256": plan["evidence"]["rendered_sha256"]}
     return plan, keys
@@ -233,7 +237,7 @@ def test_exact_apply_unchanged_repeat_and_rollback(transaction):
     transport = FakeTransport()
     receipt = apply_serve(plan, transport, **keys)
     assert transport.state.configuration == plan["evidence"]["serve"]
-    assert apply_serve(plan, transport, **keys) == receipt
+    assert apply_serve(plan, transport, prior_receipt=receipt, **keys) == receipt
     assert len(transport.writes) == 1
     rollback_serve(plan, receipt, transport, approved_sha256=keys["approved_sha256"])
     assert transport.state.configuration == {}
@@ -291,3 +295,76 @@ def test_uncertain_rollback_never_replays(transaction):
         rollback_serve(plan, receipt, restarted, approved_sha256=keys["approved_sha256"])
     assert len(transport.writes) == 2
     assert not restarted.writes
+
+
+def test_refuses_rendered_proxy_named_as_terminal(example, tmp_path):
+    browser = example["services"]["browser"]
+    viewer = browser["path_routes"][0]["upstream"]
+    viewer["port"] = example["nodes"]["edge"]["edge"]["entrypoints"]["capture"]["port"]
+    with pytest.raises(PolicyError, match="SERVE_TERMINAL_UNQUALIFIED"):
+        inspect_serve(inventory(tmp_path, example))
+    viewer["port"] = example["services"]["capture"]["upstream"]["port"]
+    with pytest.raises(PolicyError, match="SERVE_TERMINAL_UNQUALIFIED"):
+        inspect_serve(inventory(tmp_path, example))
+
+
+def test_directory_drift_during_preflight_refuses_effect(transaction, tmp_path):
+    plan, keys = transaction
+    journal = tmp_path / "journal"
+    moved = tmp_path / "reviewed-journal"
+
+    class MovedOnRead(FakeTransport):
+        def read(self):
+            journal.rename(moved)
+            journal.mkdir(mode=0o700)
+            return super().read()
+
+    transport = MovedOnRead()
+    with pytest.raises(PolicyError, match="SERVE_ATTEMPT_DIRECTORY_DRIFT"):
+        apply_serve(plan, transport, **keys)
+    assert not transport.writes
+    assert list(journal.iterdir()) == list(moved.iterdir()) == []
+
+
+def test_directory_drift_after_write_retains_original_hold(transaction, tmp_path):
+    plan, keys = transaction
+    journal = tmp_path / "journal"
+    moved = tmp_path / "reviewed-journal"
+
+    class MovedOnWrite(FakeTransport):
+        def replace(self, configuration, **kwargs):
+            proof = super().replace(configuration, **kwargs)
+            journal.rename(moved)
+            journal.mkdir(mode=0o700)
+            return proof
+
+    transport = MovedOnWrite()
+    with pytest.raises(PolicyError, match="SERVE_WRITE_UNCERTAIN"):
+        apply_serve(plan, transport, **keys)
+    assert len(transport.writes) == 1
+    assert len(list(moved.glob("*.attempt.json"))) == 1
+    assert not list(journal.iterdir())
+
+
+def test_readable_receipt_after_failed_directory_sync_cannot_rollback(transaction, tmp_path, monkeypatch):
+    plan, keys = transaction
+    journal = tmp_path / "journal"
+    original_sync = os.fsync
+
+    def fail_receipt_sync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and list(journal.glob("*.receipt.json")):
+            raise OSError("synthetic receipt directory sync failure")
+        original_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_receipt_sync)
+    transport = FakeTransport()
+    with pytest.raises(PolicyError, match="SERVE_WRITE_UNCERTAIN"):
+        apply_serve(plan, transport, **keys)
+    visible = json.loads(next(journal.glob("*.receipt.json")).read_text())
+    assert "receipt_key" not in visible
+    with pytest.raises(PolicyError, match="SERVE_ATTEMPT_HELD"):
+        apply_serve(plan, transport, **keys)
+    with pytest.raises(PolicyError, match="SERVE_ATTEMPT_HELD"):
+        rollback_serve(plan, {**visible, "receipt_key": "unknown"}, transport,
+                       approved_sha256=keys["approved_sha256"])
+    assert len(transport.writes) == 1
