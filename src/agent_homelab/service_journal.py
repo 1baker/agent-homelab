@@ -7,11 +7,11 @@ import re
 import stat
 from contextlib import contextmanager
 from pathlib import Path
-from secrets import compare_digest, token_hex
+from secrets import token_hex
 from uuid import uuid4
 
 from .service_policy import CandidateError, parse_private_json
-from .tailscale_policy import MAX_BODY, PolicyError, _directory, _json, _sha
+from .tailscale_policy import MAX_BODY, PolicyError, _directory, _json
 
 _ETAG = re.compile(r"[a-f0-9]{64}")
 _TOKEN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -68,33 +68,42 @@ class _AttemptStore:
         os.fsync(self.fd)
         self.verify()
 
-    def confirmed(self, action: str, supplied: dict | None) -> dict:
-        try:
-            self.verify()
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            descriptor = os.open(self._name(action, "receipt"), flags, dir_fd=self.fd)
-            with os.fdopen(descriptor, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-                    raise PolicyError("SERVICE_ATTEMPT_HELD")
-                payload = stream.read(MAX_BODY + 1)
-            if len(payload) > MAX_BODY:
+    def _read(self, action: str, kind: str) -> dict:
+        self.verify()
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        descriptor = os.open(self._name(action, kind), flags, dir_fd=self.fd)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
                 raise PolicyError("SERVICE_ATTEMPT_HELD")
-            record = parse_private_json(payload)
-            stored_key_hash = record.pop("receipt_key_sha256")
+            payload = stream.read(MAX_BODY + 1)
+        if len(payload) > MAX_BODY:
+            raise PolicyError("SERVICE_ATTEMPT_HELD")
+        return parse_private_json(payload)
+
+    def recover(self, action: str) -> dict:
+        try:
+            attempt = self._read(action, "attempt")
+            record = self._read(action, "receipt")
             if (
-                not isinstance(supplied, dict) or not isinstance(supplied.get("receipt_key"), str)
-                or not compare_digest(stored_key_hash, _sha(supplied["receipt_key"].encode()))
-                or {**record, "receipt_key": supplied["receipt_key"]} != supplied
-                or record.get("plan_sha256") != self.digest or not self.started(action)
+                not isinstance(record.get("receipt_key"), str) or not _ETAG.fullmatch(record["receipt_key"])
+                or record.get("plan_sha256") != self.digest
+                or not re.fullmatch(r"[a-f0-9]{32}", attempt["operation_id"])
+                or any(record.get(key) != value for key, value in attempt.items())
                 or not _valid_version(record.get("applied_etag"), record.get("applied_generation"))
             ):
                 raise PolicyError("SERVICE_ATTEMPT_HELD")
             self.verify()
-            return supplied
+            return record
         except (CandidateError, KeyError, OSError, PolicyError, TypeError):
             raise PolicyError("SERVICE_ATTEMPT_HELD") from None
+
+    def confirmed(self, action: str, supplied: dict | None) -> dict:
+        record = self.recover(action)
+        if supplied != record:
+            raise PolicyError("SERVICE_ATTEMPT_HELD")
+        return record
 
 
 @contextmanager
@@ -129,8 +138,8 @@ def journal_write(store: _AttemptStore, action: str, claim: dict, apply):
         raise PolicyError("SERVICE_ATTEMPT_HELD") from None
     try:
         receipt = {**record, **apply(operation_id)}
-        key = token_hex(32)
-        store.write(action, "receipt", {**receipt, "receipt_key_sha256": _sha(key.encode())})
-        return {**receipt, "receipt_key": key}
+        receipt["receipt_key"] = token_hex(32)
+        store.write(action, "receipt", receipt)
+        return receipt
     except (OSError, PolicyError):
         raise PolicyError("SERVICE_WRITE_UNCERTAIN") from None

@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Protocol
 
 import yaml
@@ -17,7 +18,7 @@ import yaml
 from . import tunnel_edge
 from .deploy import build_plan
 from .model import TAILNET_APPS, Inventory, tailnet_targets, validate_inventory
-from .render import RenderError, render_inventory
+from .render import TRAEFIK_IMAGE, RenderError, render_inventory, tree_digest
 from .service_journal import _attempt_store, _directory_identity, _valid_version, journal_write
 from .service_policy import CandidateError, candidate_policy
 from .tailscale_policy import PolicyError, _if_match, _json, _sha
@@ -71,10 +72,8 @@ def _runtime_candidate(data: dict, baseline: dict, node_dir: Path) -> tuple[dict
     rendered = yaml.safe_load((node_dir / "traefik" / "dynamic" / "services.yaml").read_bytes())
     dynamic = rendered["http"]
     compose = yaml.safe_load((node_dir / "compose.yaml").read_bytes())
-    expected_publications = tunnel_edge.compose_service(data["nodes"][node_name], "")["ports"]
-    expected_publications += [f"127.0.0.1:{port}:{port}" for port in ports.values()]
     _require(
-        compose["services"]["traefik"]["ports"] == expected_publications
+        compose == tunnel_edge.compose_document(data["nodes"][node_name], TRAEFIK_IMAGE, ports)
         and static == tunnel_edge.static_config(data["nodes"][node_name], ports),
         "SERVICE_RENDERED_PUBLICATION_DRIFT",
     )
@@ -237,7 +236,9 @@ def inspect_services(inventory: Inventory, baseline: dict, rendered_dir: Path) -
         _require(not rendered_dir.exists(), "SERVICE_RENDER_DIRECTORY_EXISTS")
         render_inventory(inventory, rendered_dir)
         node_name = data["tailnet_services"]["node"]
-        expected, routes = _runtime_candidate(data, baseline["traefik"]["runtime"], rendered_dir / "nodes" / node_name)
+        node_dir = rendered_dir / "nodes" / node_name
+        expected, routes = _runtime_candidate(data, baseline["traefik"]["runtime"], node_dir)
+        _verify_incumbent_tree(inventory, node_name, node_dir, installed, routes)
         deploy = build_plan(inventory, rendered_dir, node_name, observed_digest=installed)
         _require(deploy.changed, "SERVICE_NO_RENDER_CHANGE")
         deployment = deploy.to_dict()
@@ -248,6 +249,48 @@ def inspect_services(inventory: Inventory, baseline: dict, rendered_dir: Path) -
         if isinstance(exc, PolicyError):
             raise
         raise PolicyError("SERVICE_INPUT_UNQUALIFIED") from exc
+
+
+def _verify_incumbent_tree(inventory, node_name, candidate, installed, routes):
+    old_data = deepcopy(inventory.data)
+    del old_data["tailnet_services"]
+    for name in TAILNET_APPS:
+        service = old_data["services"][name]
+        public = service.get("public", {})
+        if not public.get("enabled") or public.get("edge_node") != node_name:
+            for target in tailnet_targets(service).values():
+                if target["node"] == node_name:
+                    target.pop("bridge", None)
+    with TemporaryDirectory(dir=candidate.parent.parent.parent) as temp:
+        old_render = Path(temp) / "incumbent"
+        render_inventory(Inventory(inventory.path, old_data), old_render)
+        incumbent = old_render / "nodes" / node_name
+        _require(tree_digest(incumbent) == installed, "SERVICE_INCUMBENT_TREE_DRIFT")
+        original = {p.relative_to(incumbent): p.read_bytes() for p in incumbent.rglob("*") if p.is_file()}
+
+    _require(not any(p.is_symlink() for p in candidate.rglob("*")), "SERVICE_INCUMBENT_TREE_DRIFT")
+    proposed = {p.relative_to(candidate): p.read_bytes() for p in candidate.rglob("*") if p.is_file()}
+    auth_path = Path("authelia/access_control.yml")
+    auth = yaml.safe_load(proposed[auth_path])
+    _require(auth == {"access_control": {"default_policy": "deny",
+                                        "rules": tunnel_edge.authelia_access_rules(inventory.data, node_name)}},
+             "SERVICE_INCUMBENT_TREE_DRIFT")
+    changed_configs = {
+        Path("traefik/traefik.yaml"), Path("traefik/dynamic/services.yaml"), Path("compose.yaml"), auth_path,
+    }
+    expected_units = tunnel_edge.bridge_units(inventory.data, node_name)
+    for service in routes.values():
+        for row in service["routes"].values():
+            for filename, content in row["terminal"]["bridge_files"].items():
+                _require(content == expected_units[filename], "SERVICE_TERMINAL_UNQUALIFIED")
+                path = Path("systemd") / filename
+                if path not in original:
+                    proposed.pop(path, None)
+    _require(
+        {path: content for path, content in proposed.items() if path not in changed_configs}
+        == {path: content for path, content in original.items() if path not in changed_configs},
+        "SERVICE_INCUMBENT_TREE_DRIFT",
+    )
 
 
 def _stages(baseline: dict, evidence: dict, candidate: str) -> list[dict]:
@@ -482,6 +525,46 @@ def _transition(session, plan, store, fence, name, action, current, desired):
 def _applied_version(receipt: dict) -> dict:
     return {"generation": receipt["applied_generation"], "policy_etag": receipt["policy_etag"],
             "instance": receipt["instance"]}
+
+
+def recover_receipts(
+    plan: dict, authority: ReleaseAuthority, *, approved_sha256: str,
+) -> tuple[list[dict], list[dict]]:
+    """Recover confirmed progress for compensation using the owned journal and exact readback."""
+    _require(_digest(plan) == approved_sha256, "SERVICE_PLAN_HASH_MISMATCH")
+    stages = plan["stages"]
+    confirmed: list[dict] = []
+    reversals: list[dict] = []
+    with authority.exclusive(plan["binding"]) as session, _attempt_store(plan, approved_sha256) as store:
+        fence = _proof(session, plan["binding"])
+        state, version = plan["baseline"], plan["readback"]
+
+        def recover(name, action, desired):
+            nonlocal state, version
+            receipt = store.recover(name)
+            _require(
+                receipt["fence"] == fence.serial and receipt["action"] == action
+                and receipt["prior_generation"] == version["generation"]
+                and receipt["prior_policy_etag"] == version["policy_etag"]
+                and receipt["prior_etag"] == _digest(state) and receipt["applied_etag"] == _digest(desired),
+                "SERVICE_RECOVERY_LINEAGE_UNQUALIFIED",
+            )
+            state, version = desired, _applied_version(receipt)
+            return receipt
+
+        for index, stage in enumerate(stages):
+            if store.started(f"apply-{index}"):
+                _require(index == len(confirmed), "SERVICE_RECOVERY_LINEAGE_UNQUALIFIED")
+                confirmed.append(recover(f"apply-{index}", stage["action"], stage["state"]))
+        for index in reversed(range(len(stages))):
+            if store.started(f"undo-{index}"):
+                _require(index == len(confirmed) - len(reversals) - 1, "SERVICE_RECOVERY_LINEAGE_UNQUALIFIED")
+                desired = stages[index - 1]["state"] if index else plan["baseline"]
+                reversals.append(recover(f"undo-{index}", "undo-" + stages[index]["action"], desired))
+        _require(bool(confirmed) and not store.started("withdrawal"), "SERVICE_RECOVERY_LINEAGE_UNQUALIFIED")
+        _observe(session, state, version)
+        _require(_proof(session, plan["binding"]) == fence, "SERVICE_AUTHORITY_CHANGED")
+        return confirmed, reversals
 
 
 def apply_next(plan: dict, authority: ReleaseAuthority | None, receipts: list[dict], *, approved_sha256: str) -> dict:

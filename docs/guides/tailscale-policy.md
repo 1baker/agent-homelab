@@ -184,8 +184,10 @@ private output directory, plus `--approval` and `--approval-sha256`. The
 approval binds the account and exact device IDs, release actor, authority
 evidence digest, baseline digest and inspection evidence digest. Preparation
 checks both definitions are inert and that the original policy has no
-overlapping access or matching auto-approval. The plan preserves incumbent
-Traefik health and Windows Serve handlers.
+overlapping access or matching auto-approval. The rendered incumbent tree
+must match the installed digest. Candidate changes are limited to the
+selected routes, entrypoints, access rules and managed bridges. Ordinary
+deployment refuses a rendered private Service tree.
 
 The offline commands produce files for review. The guarded effect interface
 requires separately qualified authority that excludes alternate approvers and
@@ -194,5 +196,8 @@ interface reserves effects durably and stores verified write lineage before
 testing access propagation. A confirmed write whose access check fails carries
 its receipt so the operator can withdraw it. The authority stays held until
 withdrawal and propagated denial are verified.
-An uncertain write requires read-only reconciliation. This release remains
+After a process restart, the protected journal can recover confirmed receipts
+for compensation only when the plan, authority, operation lineage and
+current readback match. An unconfirmed write requires read-only reconciliation.
+This release remains
 held while there is no qualified effect adapter or provider evidence.

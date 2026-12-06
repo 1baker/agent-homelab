@@ -14,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from . import tunnel_edge
 from .model import Inventory, InventoryError
 from .render import tree_digest
 
@@ -68,6 +69,8 @@ def build_plan(
 
 
 def apply_plan(inventory: Inventory, plan: DeploymentPlan, *, dry_run: bool = False) -> dict[str, Any]:
+    if not dry_run:
+        _refuse_service_deployment(inventory, plan)
     if dry_run or not plan.changed:
         return {"status": "planned" if dry_run else "unchanged", "plan": plan.to_dict(), "reloaded": False}
     if plan.mode == "local":
@@ -75,6 +78,17 @@ def apply_plan(inventory: Inventory, plan: DeploymentPlan, *, dry_run: bool = Fa
     if plan.mode == "ssh":
         return _apply_ssh(inventory, plan)
     raise InventoryError(f"Unsupported deployment mode: {plan.mode}")
+
+
+def _refuse_service_deployment(inventory: Inventory, plan: DeploymentPlan) -> None:
+    denied = "Private Service deployment requires the guarded release plan"
+    if tunnel_edge.private_ports(inventory.data, plan.node):
+        raise InventoryError(denied)
+    path = Path(plan.source) / "traefik" / "traefik.yaml"
+    if path.is_file():
+        static = yaml.safe_load(path.read_bytes())
+        if isinstance(static, dict) and any(name.startswith("tailnet-") for name in static.get("entryPoints", {})):
+            raise InventoryError(denied)
 
 
 def _apply_local(plan: DeploymentPlan) -> dict[str, Any]:

@@ -13,6 +13,7 @@ import yaml
 
 from agent_homelab import tunnel_edge
 from agent_homelab.cli import main
+from agent_homelab.deploy import apply_plan, build_plan
 from agent_homelab.model import InventoryError, load_inventory
 from agent_homelab.render import render_inventory, tree_digest
 from agent_homelab.service_release import (
@@ -25,6 +26,7 @@ from agent_homelab.service_release import (
     finish_withdrawal,
     inspect_services,
     prepare_services,
+    recover_receipts,
     rollback_next,
 )
 from agent_homelab.tailscale_policy import PolicyError, _json, _sha
@@ -325,6 +327,8 @@ def test_second_serving_host_after_good_read_never_writes_grants(transaction):
     assert "grants" not in authority.effects
     with pytest.raises(PolicyError, match="SERVICE_UNCERTAIN_APPLY_HELD"):
         rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+    with pytest.raises(PolicyError, match="SERVICE_ATTEMPT_HELD"):
+        recover_receipts(plan, authority, approved_sha256=digest)
     assert not authority.closed
 
 
@@ -451,6 +455,73 @@ def test_changed_rendered_incumbent_cannot_prepare_recreation(example, saved, tm
     monkeypatch.setattr("agent_homelab.service_release.render_inventory", render_with_changed_incumbent)
     with pytest.raises(PolicyError, match="SERVICE_INCUMBENT_GRAPH_DRIFT"):
         inspect_services(save_inventory(tmp_path, example), saved, tmp_path / "changed-render")
+
+
+@pytest.mark.parametrize("relative", ["authelia/access_control.yml", "cloudflared/ingress.yml"])
+def test_unrelated_file_drift_blocks_before_recreation(example, saved, tmp_path, monkeypatch, relative):
+    def render_with_drift(inventory, directory):
+        render_inventory(inventory, directory)
+        if "tailnet_services" in inventory.data:
+            path = directory / "nodes" / "edge" / relative
+            document = yaml.safe_load(path.read_text())
+            if relative.startswith("authelia"):
+                row = next(row for row in document["access_control"]["rules"] if row["domain"].endswith(".example.net"))
+                row["policy"] = "two_factor" if row["policy"] == "bypass" else "bypass"
+            else:
+                document["ingress"][-1]["service"] = "http_status:418"
+            path.write_text(yaml.safe_dump(document))
+
+    monkeypatch.setattr("agent_homelab.service_release.render_inventory", render_with_drift)
+    with pytest.raises(PolicyError, match="SERVICE_INCUMBENT_TREE_DRIFT"):
+        inspect_services(save_inventory(tmp_path, example), saved, tmp_path / "unrelated-drift")
+
+
+def test_ordinary_apply_refuses_service_tree_and_keeps_incumbent_path(example, tmp_path):
+    destination = tmp_path / "deploy"
+    example["nodes"]["edge"]["deploy"]["root"] = str(destination)
+    selected = save_inventory(tmp_path, example)
+    selected_render = tmp_path / "selected"
+    render_inventory(selected, selected_render)
+    old = deepcopy(example)
+    del old["tailnet_services"]
+    for app in APPS:
+        del old["services"][app]["upstream"]["bridge"]
+    incumbent = save_inventory(tmp_path, old)
+    selected_plan = build_plan(incumbent, selected_render, "edge")
+    for inventory in (selected, incumbent):
+        with pytest.raises(InventoryError, match="requires the guarded release plan"):
+            apply_plan(inventory, selected_plan)
+    assert not destination.exists()
+    old_render = tmp_path / "incumbent"
+    render_inventory(incumbent, old_render)
+    apply_plan(incumbent, build_plan(incumbent, old_render, "edge"))
+    assert tree_digest(destination) == tree_digest(old_render / "nodes" / "edge")
+
+
+def test_restart_recovers_unreturned_confirmed_receipt_for_withdrawal(transaction, monkeypatch):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1)
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_homelab.service_release._verify_access", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            apply_next(plan, authority, receipts, approved_sha256=digest)
+    restarted = FakeAuthority(deepcopy(plan))
+    restarted.observation = deepcopy(authority.observation)
+    restarted.confirmed_writes = authority.confirmed_writes
+    recovered, reversals = recover_receipts(deepcopy(plan), restarted, approved_sha256=digest)
+    assert len(recovered) == len(plan["stages"]) and not reversals and restarted.effects == []
+    original = restarted.observation
+    restarted.observation = replace(original, generation="unexpected-generation")
+    with pytest.raises(PolicyError, match="SERVICE_READBACK_DRIFT"):
+        recover_receipts(plan, restarted, approved_sha256=digest)
+    restarted.observation = original
+    restored = rollback_next(plan, restarted, recovered, [], approved_sha256=digest)
+    assert restored["action"] == "undo-grants" and restarted.effects == ["undo-grants"]
+    assert restarted.observation.state["policy"] == POLICY and not restarted.closed
 
 
 def test_private_reader_refuses_fifo_without_waiting(tmp_path):
