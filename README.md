@@ -56,6 +56,12 @@ python -m venv .venv
 
 ## First setup
 
+Before running `render`, `plan`, or `apply`, have the host operator provision
+the root-owned release policy. Existing installations that use only the
+ordinary release commands need an explicit `ordinary-only` policy before
+using those commands on this version.
+[Release policy requirements](docs/guides/tailscale-policy.md#dedicated-two-service-release)
+
 Create an ignored site inventory and inspect prerequisites:
 
 ```bash

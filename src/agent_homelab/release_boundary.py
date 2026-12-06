@@ -21,9 +21,20 @@ def _require(ok, code="RELEASE_BOUNDARY_UNQUALIFIED"):
 
 
 def _absolute(value):
+    try:
+        path = Path(value).expanduser().absolute()
+    except RuntimeError:
+        raise PolicyError("RELEASE_OPERAND_UNQUALIFIED") from None
+    _require(".." not in path.parts and path.anchor == "/", "RELEASE_OPERAND_UNQUALIFIED")
+    return path
+
+
+def record_path(value):
+    """Read a canonical path from frozen policy or plan data."""
+    _require(isinstance(value, str))
     path = Path(value)
-    _require(".." not in path.parts and path.anchor != "//")
-    return path.absolute()
+    _require(path.anchor == "/" and str(path) == value and ".." not in path.parts)
+    return path
 
 
 def _mounts():
@@ -74,7 +85,7 @@ class ReleaseBoundary:
         for field in _OPERANDS:
             value = getattr(args, field, None)
             if value is not None:
-                self.operand(value)
+                setattr(args, field, self.operand(value))
 
 @dataclass(frozen=True)
 class BoundaryPair:
@@ -114,9 +125,9 @@ def _qualified_bindings():
         _require(isinstance(record, dict) and set(record) == {"uid", "workspace", "target", "identity"})
         uid = record["uid"]
         _require(type(uid) is int and uid > 0)
-        workspace, target = Path(record["workspace"]), Path(record["target"])
-        _require(workspace.is_absolute() and target.is_absolute() and ".." not in workspace.parts + target.parts
-                 and workspace in target.parents)
+        workspace = record_path(record["workspace"])
+        target = record_path(record["target"])
+        _require(workspace in target.parents)
         bindings.append(ReleaseBoundary(workspace, target, uid))
     ordinary, service = bindings
     _require(ordinary.uid != service.uid)
@@ -139,14 +150,14 @@ def current(role):
 
 def ordinary_inputs(args):
     pair = current("ordinary")
+    field = "output" if args.command == "render" else "rendered"
     if pair is None:
+        args.inventory = _absolute(args.inventory)
+        setattr(args, field, _absolute(getattr(args, field)))
         return None
     owned = pair.ordinary
-    owned.operand(args.inventory)
-    if args.command == "render":
-        owned.operand(args.output, tree=True)
-    else:
-        owned.operand(args.rendered, tree=True)
+    args.inventory = owned.operand(args.inventory)
+    setattr(args, field, owned.operand(getattr(args, field), tree=True))
     return owned
 
 
@@ -156,4 +167,4 @@ def ordinary_destination(boundary, inventory, args):
     deployment = inventory.nodes.get(args.node, {}).get("deploy", {})
     _require(deployment.get("mode", "local") == "local"
              and _absolute(deployment.get("root", "")) == boundary.target, "RELEASE_WRONG_DESTINATION")
-    boundary.operand(boundary.target, tree=True, allow_target=True)
+    deployment["root"] = str(boundary.operand(boundary.target, tree=True, allow_target=True))

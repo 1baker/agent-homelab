@@ -4,9 +4,10 @@ import argparse
 import os
 import stat
 import sys
+from pathlib import Path
 
 from . import release_boundary
-from .service_namespace import _held_path, check_separate_paths
+from .service_namespace import _held_path
 from .service_policy import parse_private_json
 from .service_release import (
     ReleaseAuthority,
@@ -41,7 +42,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
             action.add_argument("--progress")
 
 
-def _read(value: str) -> bytes:
+def _read(value: str | Path) -> bytes:
     path = _path(value)
     try:
         with _held_path(str(path.parent)) as (parent, _):
@@ -63,8 +64,6 @@ def _prepare(args: argparse.Namespace, pair: release_boundary.BoundaryPair) -> N
     bundle = parse_private_json(_read(args.bundle))
     baseline = parse_private_json(_read(args.baseline))
     _check_targets(baseline, pair)
-    check_separate_paths(args.output_dir, baseline["incumbent"]["root"])
-    check_separate_paths(args.output_dir, baseline["namespace"]["parent"])
     output = _directory(args.output_dir)
     if any(output.iterdir()):
         raise PolicyError("SERVICE_OUTPUT_NOT_EMPTY")
@@ -82,8 +81,8 @@ def _prepare(args: argparse.Namespace, pair: release_boundary.BoundaryPair) -> N
 
 def _check_targets(baseline, pair):
     if (
-        release_boundary._absolute(baseline["incumbent"]["root"]) != pair.ordinary.target
-        or release_boundary._absolute(baseline["namespace"]["parent"]) != pair.service.target
+        release_boundary.record_path(baseline["incumbent"]["root"]) != pair.ordinary.target
+        or release_boundary.record_path(baseline["namespace"]["parent"]) != pair.service.target
     ):
         raise PolicyError("RELEASE_WRONG_DESTINATION")
 
@@ -91,7 +90,9 @@ def _check_targets(baseline, pair):
 def _admit_plan(args, plan, pair):
     pair.service.side_inputs(args)
     _check_targets(plan["baseline"], pair)
-    pair.service.operand(plan["transaction_directory"]["path"])
+    # The journal path is part of the approved digest. Require its canonical
+    # spelling so the journal consumes exactly the admitted path.
+    pair.service.operand(release_boundary.record_path(plan["transaction_directory"]["path"]))
 
 
 def _execute(args: argparse.Namespace, authority: ReleaseAuthority, pair: release_boundary.BoundaryPair) -> None:
@@ -100,10 +101,7 @@ def _execute(args: argparse.Namespace, authority: ReleaseAuthority, pair: releas
     if _sha(payload) != digest:
         raise PolicyError("SERVICE_PLAN_HASH_MISMATCH")
     plan = parse_private_json(payload)
-    baseline = plan["baseline"]
     _admit_plan(args, plan, pair)
-    check_separate_paths(args.receipt, baseline["incumbent"]["root"])
-    check_separate_paths(args.receipt, baseline["namespace"]["parent"])
     receipt = _path(args.receipt)
     _directory(receipt.parent)
     if receipt.exists():

@@ -350,8 +350,14 @@ def fake_service_boundary(monkeypatch, workspace, baseline):
                   (workspace, Path(baseline["namespace"]["parent"])))
 
 
-def test_offline_cli_renders_and_freezes_approved_plan(example, saved, tmp_path, monkeypatch):
+@pytest.mark.parametrize("notation", ["absolute", "home"])
+def test_offline_cli_renders_and_freezes_approved_plan(example, saved, tmp_path, monkeypatch, notation):
     fake_service_boundary(monkeypatch, tmp_path, saved)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    def argument(path):
+        return "~/" + str(path.relative_to(tmp_path)) if notation == "home" else str(path)
     from agent_homelab import tailscale_policy
     monkeypatch.setattr(tailscale_policy, "PolicyClient", lambda *_: pytest.fail("live client constructed"))
     bundle_file, baseline_file, approval_file = [tmp_path / name for name in
@@ -362,15 +368,16 @@ def test_offline_cli_renders_and_freezes_approved_plan(example, saved, tmp_path,
     baseline_file.write_bytes(_json(saved))
     for kind in ("inspect", "prepare"):
         (tmp_path / kind).mkdir(mode=0o700)
-    args = ["--bundle", str(bundle_file), "--baseline", str(baseline_file)]
-    assert main(["service-release", "render", *args, "--output-dir", str(tmp_path / "inspect")]) == 0
+    args = ["--bundle", argument(bundle_file), "--baseline", argument(baseline_file)]
+    assert main(["service-release", "render", *args, "--output-dir", argument(tmp_path / "inspect")]) == 0
     evidence = (tmp_path / "inspect" / "evidence.json").read_bytes()
     approval_file.write_bytes(_json({
         "account": ACCOUNT, "devices": [DEVICE], "actor": "release-actor", "authority_sha256": "a" * 64,
         "evidence_sha256": _sha(evidence), "baseline_sha256": _digest(saved),
     }))
-    assert main(["service-release", "plan", *args, "--approval", str(approval_file),
-                 "--approval-sha256", _sha(approval_file.read_bytes()), "--output-dir", str(tmp_path / "prepare")]) == 0
+    assert main(["service-release", "plan", *args, "--approval", argument(approval_file),
+                 "--approval-sha256", _sha(approval_file.read_bytes()),
+                 "--output-dir", argument(tmp_path / "prepare")]) == 0
     assert (tmp_path / "prepare" / "plan.json").stat().st_mode & 0o777 == 0o600
 
 
@@ -578,33 +585,43 @@ def deny_tree_access(monkeypatch, forbidden):
     monkeypatch.setattr(Path, "open", traced_path)
 
 
-def test_service_cli_applies_and_rolls_back_without_opening_incumbent(transaction, monkeypatch, tmp_path):
+@pytest.mark.parametrize("notation", ["absolute", "home"])
+def test_service_cli_applies_and_rolls_back_without_opening_incumbent(transaction, monkeypatch, tmp_path, notation):
     plan, authority, digest = transaction
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    def argument(path):
+        return "~/" + str(path.relative_to(tmp_path)) if notation == "home" else str(path)
+
     directory = tmp_path / "state"
     plan_file = directory / "plan.json"
     plan_file.touch(mode=0o600)
     plan_file.write_bytes(_json(plan))
-    args = ["--plan", str(plan_file), "--approved-sha256", digest]
+    args = ["--plan", argument(plan_file), "--approved-sha256", digest]
     progress = directory / "progress.json"
     original = service_cli.run
     fake_service_boundary(monkeypatch, tmp_path, plan["baseline"])
     with monkeypatch.context() as patch:
         deny_tree_access(patch, Path(plan["baseline"]["incumbent"]["root"]))
-        assert main(["service-release", "deploy", *args, "--receipt", str(progress)]) == 2
+        assert main(["service-release", "deploy", *args, "--receipt", argument(progress)]) == 2
         assert not progress.exists()
         patch.setattr(service_cli, "run", lambda args: original(args, authority=authority))
-        assert main(["service-release", "deploy", *args, "--receipt", str(progress)]) == 0
+        assert main(["service-release", "deploy", *args, "--receipt", argument(progress)]) == 0
         undo = directory / "undo.json"
-        assert main(["service-release", "rollback", *args, "--progress", str(progress), "--receipt", str(undo)]) == 0
+        assert main(["service-release", "rollback", *args, "--progress", argument(progress),
+                     "--receipt", argument(undo)]) == 0
         closed = directory / "closed.json"
-        assert main(["service-release", "rollback", *args, "--progress", str(undo), "--receipt", str(closed)]) == 0
+        assert main(["service-release", "rollback", *args, "--progress", argument(undo),
+                     "--receipt", argument(closed)]) == 0
     assert authority.effects == ["recreate", "undo-recreate"]
     assert authority.closed
     root = Path(plan["baseline"]["incumbent"]["root"])
     assert tree_digest(root) == plan["baseline"]["incumbent"]["installed_sha256"]
 
 
-def test_ordinary_cli_apply_and_automatic_rollback_ignore_service_tree(tmp_path, example, saved, monkeypatch):
+@pytest.mark.parametrize("notation", ["absolute", "home"])
+def test_ordinary_cli_apply_and_automatic_rollback_ignore_service_tree(tmp_path, example, saved, monkeypatch, notation):
     old = deepcopy(bundle(example)["inventory"])
     for name in APPS:
         old["services"][name]["upstream"].pop("bridge")
@@ -628,14 +645,18 @@ def test_ordinary_cli_apply_and_automatic_rollback_ignore_service_tree(tmp_path,
     service = Path(saved["namespace"]["parent"])
     original_service = tree_digest(service)
     fake_boundary(monkeypatch, "ordinary", (work, destination), (service, service / "installed"))
+    monkeypatch.setenv("HOME", str(work))
+    monkeypatch.chdir(work)
+    inventory_arg = "~/inventory.yaml" if notation == "home" else str(inventory.path)
+    render_arg = "~/ordinary-render" if notation == "home" else str(render_path)
     with monkeypatch.context() as patch:
         deny_tree_access(patch, service)
         patch.setattr("agent_homelab.deploy.subprocess.run", fail_reload)
-        assert main(["render", "--inventory", str(inventory.path), "--output", str(render_path)]) == 0
+        assert main(["render", "--inventory", inventory_arg, "--output", render_arg]) == 0
         changed = render_path / "nodes" / "edge" / "fixture-change"
         changed.write_text("new")
         changed.chmod(0o600)
-        args = ["--inventory", str(inventory.path), "--rendered", str(render_path), "--node", "edge"]
+        args = ["--inventory", inventory_arg, "--rendered", render_arg, "--node", "edge"]
         assert main(["plan", *args]) == 0
         with pytest.raises(subprocess.CalledProcessError):
             main(["apply", *args])
@@ -779,8 +800,8 @@ def test_service_cli_rejects_output_in_incumbent_before_any_access(example, save
 
 
 @pytest.mark.parametrize("field", ["bundle", "baseline", "approval", "output-dir", "plan", "progress", "receipt"])
-@pytest.mark.parametrize("alias", ["direct", "symlink", "mount"])
-def test_service_cli_rejects_every_opposite_root_operand(saved, tmp_path, monkeypatch, field, alias):
+@pytest.mark.parametrize("alias", ["direct", "symlink", "mount", "home"])
+def test_service_cli_rejects_every_opposite_root_operand(saved, tmp_path, monkeypatch, field, alias, capsys):
     fake_service_boundary(monkeypatch, tmp_path, saved)
     forbidden = Path(saved["incumbent"]["root"])
     trusted = tmp_path / "local"
@@ -794,6 +815,10 @@ def test_service_cli_rejects_every_opposite_root_operand(saved, tmp_path, monkey
         mount = tmp_path / "alias"
         monkeypatch.setattr(release_boundary, "_mounts", lambda: {mount})
         suspect = mount / "fixture-input"
+    elif alias == "home":
+        monkeypatch.setenv("HOME", str(forbidden))
+        monkeypatch.chdir(tmp_path)
+        suspect = "~/fixture-input"
     if field in {"bundle", "baseline", "approval", "output-dir"}:
         action = "plan"
         values = dict.fromkeys(("bundle", "baseline", "approval", "output-dir"), str(trusted))
@@ -808,10 +833,13 @@ def test_service_cli_rejects_every_opposite_root_operand(saved, tmp_path, monkey
         patch.setattr(service_cli, "_read", lambda _: pytest.fail("Service input opened before boundary check"))
         args = [item for key, value in values.items() for item in ("--" + key, value)]
         assert main(["service-release", action, *args]) == 2
+    if alias == "home":
+        assert "RELEASE_OPERAND_OUTSIDE_WORKSPACE" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("field", ["inventory", "output", "rendered", "destination", "alias"])
-def test_ordinary_cli_rejects_opposite_root_before_access(example, saved, tmp_path, monkeypatch, field):
+@pytest.mark.parametrize("field", ["inventory", "output", "rendered", "destination", "alias",
+                                    "home-inventory", "home-output", "home-rendered"])
+def test_ordinary_cli_rejects_opposite_root_before_access(example, saved, tmp_path, monkeypatch, field, capsys):
     service = Path(saved["namespace"]["parent"])
     work = tmp_path / "ordinary"
     work.mkdir(mode=0o700)
@@ -826,15 +854,21 @@ def test_ordinary_cli_rejects_opposite_root_before_access(example, saved, tmp_pa
     alias = work / "alias"
     alias.symlink_to(service, target_is_directory=True)
     fake_boundary(monkeypatch, "ordinary", (work, target), (service, service / "installed"))
+    monkeypatch.setenv("HOME", str(service))
+    monkeypatch.chdir(work)
     with monkeypatch.context() as patch:
         deny_tree_access(patch, service)
-        if field in {"inventory", "output"}:
-            args = ["render", "--inventory", str(service / "input" if field == "inventory" else inventory.path),
-                    "--output", str(service / "render" if field == "output" else rendered)]
+        if field.removeprefix("home-") in {"inventory", "output"}:
+            selected_inventory = {"inventory": service / "input", "home-inventory": "~/input"}
+            selected_output = {"output": service / "render", "home-output": "~/render"}
+            args = ["render", "--inventory", str(selected_inventory.get(field, inventory.path)),
+                    "--output", str(selected_output.get(field, rendered))]
         else:
-            selected = {"rendered": service, "alias": alias}.get(field, rendered)
+            selected = {"rendered": service, "alias": alias, "home-rendered": "~/rendered"}.get(field, rendered)
             args = ["apply", "--inventory", str(inventory.path), "--node", "edge", "--rendered", str(selected)]
         assert main(args) == 2
+    if field.startswith("home-"):
+        assert "RELEASE_OPERAND_OUTSIDE_WORKSPACE" in capsys.readouterr().err
 
 
 def test_modified_candidate_refused_before_publication(transaction):

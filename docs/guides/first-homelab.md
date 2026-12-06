@@ -17,6 +17,12 @@ Replace all documentation addresses and domains in the ignored inventory. Set no
 
 ## 3. Bootstrap edge and service hosts
 
+Have the host operator provision the root-owned release policy before
+running `render`, `plan`, or `apply`. Existing installations that use only
+the ordinary release commands also need an explicit `ordinary-only` policy
+before running those commands on this version.
+[Release policy requirements](tailscale-policy.md#dedicated-two-service-release)
+
 ```bash
 agent-homelab validate --inventory homelab.yaml
 agent-homelab bootstrap --inventory homelab.yaml --node gateway --acme-email operator@example.invalid
