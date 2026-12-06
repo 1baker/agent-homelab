@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address, ip_network
@@ -15,7 +16,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from . import tunnel_edge
-from .model import Inventory, edge_mode
+from .model import Inventory, edge_mode, serve_endpoint_ip
 from .render import RenderError, _check_safety
 from .serve_grant import CandidateError, parse_private_json, render_serve_grant
 from .tailscale_policy import (
@@ -47,7 +48,7 @@ def _addresses(values: list[str]) -> tuple:
 
 def _service_routes(
     inventory: Inventory, node: str, hostname: str, service_name: str, rendered: dict, units: dict,
-    proxy_ports: set[int], terminal_owners: dict[int, set[str]],
+    proxy_ports: set[int], loopback_claims: Counter[int],
 ) -> dict:
     service = inventory.services.get(service_name, {})
     public = service.get("public", {})
@@ -114,7 +115,7 @@ def _service_routes(
         middleware = {name: rendered.get("middlewares", {}).get(name) for name in router.get("middlewares", ())}
         if any(value is None for value in middleware.values()):
             raise PolicyError("SERVE_OPAQUE_ROUTE")
-        terminal = _named_terminal(service_name, upstream, edge, units, proxy_ports, terminal_owners)
+        terminal = _named_terminal(service_name, upstream, edge, units, proxy_ports, loopback_claims)
         routes[name] = {
             "router": router, "backend": backend, "upstream": upstream, "middlewares": middleware,
             "terminal": terminal,
@@ -123,12 +124,12 @@ def _service_routes(
 
 
 def _named_terminal(
-    service: str, upstream: dict, edge: dict, units: dict, proxy_ports: set[int], terminal_owners: dict[int, set[str]],
+    service: str, upstream: dict, edge: dict, units: dict, proxy_ports: set[int], loopback_claims: Counter[int],
 ) -> dict:
     bridge = upstream["bridge"]
     if (
         bridge.get("terminal_service") != service or bridge.get("requires_unit")
-        or upstream["port"] in proxy_ports or terminal_owners.get(upstream["port"]) != {service}
+        or upstream["port"] in proxy_ports or loopback_claims[upstream["port"]] != 1
     ):
         raise PolicyError("SERVE_TERMINAL_UNQUALIFIED")
     name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
@@ -174,17 +175,17 @@ def inspect_serve(inventory: Inventory) -> dict:
         int(line.rpartition(":")[2]) for name, unit in units.items() if name.endswith(".socket")
         for line in unit.splitlines() if line.startswith("ListenStream=")
     )
-    terminal_owners: dict[int, set[str]] = {}
-    for name, service in inventory.services.items():
+    loopback_claims: Counter[int] = Counter()
+    for service in inventory.services.values():
         upstreams = [service["upstream"], *(route["upstream"] for route in service.get("path_routes", ()))]
         oauth = service.get("public", {}).get("oauth_mcp")
         if oauth:
             upstreams.append(oauth["upstream"])
         for upstream in upstreams:
-            if upstream["node"] == node and upstream["host"] == "127.0.0.1":
-                terminal_owners.setdefault(upstream["port"], set()).add(name)
+            if upstream["node"] == node and serve_endpoint_ip(upstream["host"]).is_loopback:
+                loopback_claims[upstream["port"]] += 1
     routes = [
-        _service_routes(inventory, node, hostname, name, rendered, units, proxy_ports, terminal_owners)
+        _service_routes(inventory, node, hostname, name, rendered, units, proxy_ports, loopback_claims)
         for name in sorted(inputs["services"])
     ]
     if len({route["origin_port"] for route in routes}) != 3:

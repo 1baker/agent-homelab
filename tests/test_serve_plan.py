@@ -3,14 +3,15 @@ import os
 import stat
 from copy import deepcopy
 from dataclasses import replace
-from ipaddress import ip_network
+from ipaddress import IPv4Address, ip_network
 from pathlib import Path
 
 import pytest
 import yaml
 
+from agent_homelab import tunnel_edge
 from agent_homelab.cli import main
-from agent_homelab.model import load_inventory
+from agent_homelab.model import InventoryError, load_inventory
 from agent_homelab.serve_grant import CandidateError
 from agent_homelab.serve_plan import (
     ServeState,
@@ -306,6 +307,52 @@ def test_refuses_rendered_proxy_named_as_terminal(example, tmp_path):
     viewer["port"] = example["services"]["capture"]["upstream"]["port"]
     with pytest.raises(PolicyError, match="SERVE_TERMINAL_UNQUALIFIED"):
         inspect_serve(inventory(tmp_path, example))
+
+
+@pytest.mark.parametrize("host", ["localhost", "relay.example.net"])
+def test_serve_inventory_refuses_hostname_upstream(example, tmp_path, host):
+    example["services"]["private"] = {
+        "upstream": {"node": "edge", "scheme": "http", "host": host, "port": 9410,
+                     "port_source": "synthetic private application"},
+    }
+    with pytest.raises(InventoryError, match=r"services\.private\.upstream\.host: .*literal IP"):
+        inventory(tmp_path, example)
+
+
+@pytest.mark.parametrize("host", [
+    "127.0.0.1", str(IPv4Address("127.0.0.1") + 1), "::1", "[0:0:0:0:0:0:0:1]",
+    "::ffff:127.0.0.1", "[::FFFF:7f00:2]",
+])
+def test_serve_terminal_loopback_ownership_is_per_port(example, tmp_path, host):
+    viewer = example["services"]["browser"]["path_routes"][0]["upstream"]
+    competing = {"node": "edge", "scheme": "http", "host": host, "port": viewer["port"],
+                 "port_source": "synthetic private application"}
+    example["services"]["private"] = {"upstream": competing}
+    with pytest.raises(PolicyError, match="SERVE_TERMINAL_UNQUALIFIED"):
+        inspect_serve(inventory(tmp_path, example))
+    competing["port"] += 1
+    assert inspect_serve(inventory(tmp_path, example))["routes"]
+
+
+def test_serve_terminal_refuses_second_loopback_claim_within_service(example, tmp_path):
+    browser = example["services"]["browser"]
+    browser["path_routes"][0]["upstream"]["port"] = browser["upstream"]["port"]
+    with pytest.raises(PolicyError, match="SERVE_TERMINAL_UNQUALIFIED"):
+        inspect_serve(inventory(tmp_path, example))
+
+
+def test_tunnel_requires_a_health_entrypoint(example, tmp_path):
+    entrypoints = example["nodes"]["edge"]["edge"]["entrypoints"]
+    for settings in entrypoints.values():
+        settings["health_probe"] = False
+    with pytest.raises(InventoryError, match="at least one entrypoint must retain the tunnel health probe"):
+        inventory(tmp_path, example)
+    entrypoints["health"] = {"port": 9103}
+    inv = inventory(tmp_path, example)
+    router = tunnel_edge.dynamic_config(inv.data, "edge")["http"]["routers"]["agent-homelab-health"]
+    assert router["entryPoints"] == ["health"]
+    assert router["service"] == "ping@internal"
+    assert inspect_serve(inv)["routes"]
 
 
 def test_directory_drift_during_preflight_refuses_effect(transaction, tmp_path):
