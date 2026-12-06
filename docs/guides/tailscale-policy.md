@@ -102,6 +102,75 @@ live read/plan acceptance. Public status contains outcomes and hashes; full
 policy bytes and diffs stay private. Provider errors are classified without
 retaining or printing their response bodies.
 
+### Derive a candidate from inventory
+
+An inventory with `tailnet_binding_plan` describes dedicated new destinations
+for the selected Option A services. Supply the verified node and tailnet
+address, service paths, port range, complete occupied-port evidence and
+observed private origins. The planner refuses incumbent use and skips occupied
+and reserved destinations. A listener must have one loopback-only Compose
+publication and only routers and backends owned by that service. The existing
+direct-edge `443:443` publication is broad and fails this admission check.
+A dedicated tunnel entrypoint can use `health_probe: false` to exclude the
+hostless health route; keep any operational health probe on a separate
+entrypoint. Inventories without the optional planning block keep their existing
+render and publication behavior.
+
+For a generated socket bridge, the inventory custodian sets
+`bridge.terminal_backend: true` only after qualifying the declared upstream as
+the final service. The listener record pins the generated socket and proxy
+unit digests and the terminal address and port. An unresolved external relay,
+a bridge with an external `requires_unit`, or ambiguous bridge ownership holds
+admission. This optional inventory field leaves ordinary node rendering
+unchanged. Review a fresh listener digest for existing draft approvals.
+
+Generate a private review record before signing off on any listener. Put the
+output in an existing owner-only directory outside Git.
+
+```sh
+agent-homelab tailscale-policy describe-listeners \
+  --inventory /private/inventory.yaml --output /private/listeners.json
+```
+
+In plain English: this records what the renderer would serve, with the owning
+service, literal hosts, effective route targets, origin and proposed tailnet
+publication. It creates no approved bindings or policy candidate. Review the
+full listener and carry its `listener_sha256` into a separate approval record
+only when the complete outcome matches the recorded decision. A bare `Host`
+rule covers all paths on that literal host and must be explicitly in scope.
+
+The private approval uses `version: 2`, `scope: option-a`, the approved
+`account`, and the three eligible `services`. Each service entry contains its
+`service` identifier, exact `paths`, and the independently reviewed
+`listener_sha256`; use JSON `null` for a service that has no approved listener
+yet. Old matcher-only approvals and artifacts require fresh review. Pass the
+approval file and verified approval digest to `validate` and `render` as
+`--tailnet-approval` and `--tailnet-approval-sha256`. The render writes private
+`tailnet-bindings.json` outside the deployable node files, and the manifest
+records its digest. The same approval cannot admit a changed listener even if
+its host and path matchers stay the same.
+
+Keep the rendered artifact and the saved policy snapshot in private
+directories outside Git. Reuse the same inventory, its rendered binding
+digest, and the same approval record to prepare candidate bytes locally.
+
+```sh
+agent-homelab tailscale-policy candidate --snapshot /private/policy-snapshot \
+  --inventory /private/inventory.yaml \
+  --bindings /private/rendered/tailnet-bindings.json --bindings-sha256 BINDINGS_SHA256 \
+  --approval /private/option-a.json --approval-sha256 APPROVAL_SHA256 \
+  --candidate /private/candidate.hujson
+```
+
+In plain English: this command recompiles the inventory and verifies that it
+produces the exact binding artifact. It verifies the saved policy digest,
+checks each full listener against independent approval, preserves
+unrelated policy text, and writes one private candidate. It needs no
+credentials or network connection. If an existing ACL or grant may already
+cover the destination or its access cannot be resolved, it refuses the
+candidate. Pass the written candidate to `tailscale-policy plan` for the
+existing provider validation and review.
+
 ## Conditional writes, deferred until needed
 
 A separate writer reference must be configured explicitly. Leave it absent for
