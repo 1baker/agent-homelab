@@ -217,7 +217,7 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _json(data: dict[str, Any]) -> bytes:
+def _json(data: object) -> bytes:
     return (json.dumps(data, indent=2, sort_keys=True) + "\n").encode()
 
 
@@ -539,6 +539,14 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
     read = sub.add_parser("read", help="save canonical raw policy and ETag privately")
     read.add_argument("--inventory", default="homelab.yaml")
     read.add_argument("--snapshot-dir", required=True)
+    inspect = sub.add_parser("inspect-services", help="render and describe the two private Services offline")
+    prepare = sub.add_parser("prepare-services", help="prepare an approved two-Service release offline")
+    for command in (inspect, prepare):
+        command.add_argument("--inventory", required=True)
+        command.add_argument("--baseline", required=True)
+        command.add_argument("--output-dir", required=True)
+    prepare.add_argument("--approval", required=True)
+    prepare.add_argument("--approval-sha256", required=True)
     plan = sub.add_parser("plan", help="save a private diff and vendor validation result")
     plan.add_argument("--inventory", default="homelab.yaml")
     plan.add_argument("--snapshot", required=True)
@@ -560,10 +568,42 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
     return group
 
 
+def _offline_services(args: argparse.Namespace) -> dict:
+    from .service_policy import parse_private_json
+    from .service_release import inspect_services, prepare_services
+
+    output = _directory(args.output_dir)
+    if any(output.iterdir()):
+        raise PolicyError("SERVICE_PLAN_DIRECTORY_NOT_EMPTY")
+    baseline = parse_private_json(_private_read(args.baseline))
+    inventory = load_inventory(args.inventory)
+    previous_umask = os.umask(0o077)
+    try:
+        if args.tailscale_command == "inspect-services":
+            body = _json(inspect_services(inventory, baseline, output / "render"))
+            filename = "evidence.json"
+            status = "SERVICES_DESCRIBED"
+        else:
+            raw = _private_read(args.approval)
+            if _sha(raw) != args.approval_sha256:
+                raise PolicyError("SERVICE_APPROVAL_HASH_MISMATCH")
+            body = _json(prepare_services(
+                inventory, baseline, parse_private_json(raw), rendered_dir=output / "render", state_dir=output,
+            ))
+            filename = "plan.json"
+            status = "SERVICE_PLAN_SAVED"
+        _private_write(output / filename, body)
+    finally:
+        os.umask(previous_umask)
+    return {"status": status, "sha256": _sha(body)}
+
+
 def run(args: argparse.Namespace) -> int:
     try:
         if args.tailscale_command == "enroll":
             result = enroll(args.credential_file)
+        elif args.tailscale_command in {"inspect-services", "prepare-services"}:
+            result = _offline_services(args)
         else:
             settings = Settings.from_inventory(args.inventory)
             if args.tailscale_command == "read":

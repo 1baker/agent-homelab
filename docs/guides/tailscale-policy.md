@@ -155,3 +155,42 @@ Error output is sanitized, not a dump of provider responses or credential files.
 Sources: [OAuth clients](https://tailscale.com/docs/features/oauth-clients),
 [scope dependencies](https://tailscale.com/docs/reference/trust-credentials), and
 [official raw-policy client](https://github.com/tailscale/tailscale-client-go-v2/blob/main/policyfile.go).
+
+## Two private Tailscale Services
+
+Existing inventories remain valid under the current schema version. Add the
+optional block to opt in and remove it to render the incumbent layout again.
+
+The optional `tailnet_services` inventory block selects a tunnel node and
+requires entries for `screenshot-to-code` and `ollama`. Set each entry's
+`hostname` to its assigned Service hostname and `port` to a distinct,
+unused loopback Traefik port. Each `routes` row specifies `path`, `match`,
+`method`, `target`, `priority` and `websocket`. Use reviewed application
+paths, unique priorities and the existing managed backend target for each row.
+Ollama routes require exact paths. Screenshot-to-code WebSocket routes require
+an exact GET path and the Service's same-origin header. Both apps require an
+existing Authelia policy and named terminal bridge on the selected node.
+
+`tailscale-policy inspect-services` takes `--inventory`, `--baseline` and a
+new private `--output-dir`. The baseline captures tailnet identity, exact
+Service definitions and host sets, device identities, Windows Serve state,
+raw policy, installed tree digest, effective Traefik router and listener
+state, and independent runtime and policy versions. The normal inventory and
+render/plan pipeline produces the candidate. The output pins the exact
+render, routes and backend files for approval. Preserve it outside Git.
+
+`tailscale-policy prepare-services` takes the same inputs and a separate
+private output directory, plus `--approval` and `--approval-sha256`. The
+approval binds the account and exact device IDs, release actor, authority
+evidence digest, baseline digest and inspection evidence digest. Preparation
+checks both definitions are inert and that the original policy has no
+overlapping access or matching auto-approval. The plan preserves incumbent
+Traefik health and Windows Serve handlers.
+
+The offline commands produce files for review. The guarded effect interface
+requires separately qualified authority that excludes alternate approvers and
+checks both host sets and the policy version inside the write boundary. The
+interface reserves effects durably, requires write-linked readback, and keeps
+authority held until grant withdrawal and propagated denial are verified.
+An uncertain write requires read-only reconciliation. This release remains
+held while there is no qualified effect adapter or provider evidence.

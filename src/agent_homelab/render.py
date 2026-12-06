@@ -73,12 +73,13 @@ def _check_safety(node_name: str, static: dict[str, Any], dynamic: dict[str, Any
 
 def _render_tunnel_node(data: dict[str, Any], node_name: str, node_dir: Path) -> None:
     node = data["nodes"][node_name]
-    static = tunnel_edge.static_config(node)
+    private_ports = tunnel_edge.private_ports(data, node_name)
+    static = tunnel_edge.static_config(node, private_ports)
     dynamic = tunnel_edge.dynamic_config(data, node_name)
     _check_safety(node_name, static, dynamic)
     _write_yaml(node_dir / "traefik" / "traefik.yaml", static)
     _write_yaml(node_dir / "traefik" / "dynamic" / "services.yaml", dynamic)
-    _write_yaml(node_dir / "compose.yaml", tunnel_edge.compose_document(node, TRAEFIK_IMAGE))
+    _write_yaml(node_dir / "compose.yaml", tunnel_edge.compose_document(node, TRAEFIK_IMAGE, private_ports))
     serve = tunnel_edge.tailscale_serve(node)
     if serve:
         _write_text(node_dir / "tailscale" / "serve.sh", serve)

@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .model import TAILNET_APPS, tailnet_targets
+
 AUTHELIA_FORWARD_AUTH = "http://authelia:9091/api/authz/forward-auth"
 AUTH_RESPONSE_HEADERS = ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"]
 IDENTITY_HEADERS = [
@@ -46,12 +48,19 @@ def host_pin_name(hostname: str) -> str:
     return f"authz-host-{slug(hostname)}"
 
 
-def static_config(node: dict[str, Any]) -> dict[str, Any]:
+def static_config(node: dict[str, Any], private_ports: dict[str, int] | None = None) -> dict[str, Any]:
     edge = node["edge"]
     entrypoints = {
         name: {"address": f":{value['port']}", "forwardedHeaders": {"trustedIPs": list(edge["trusted_ips"])}}
         for name, value in sorted(edge["entrypoints"].items())
     }
+    if private_ports:
+        for name, entry in entrypoints.items():
+            if name != "traefik":
+                entry["asDefault"] = True
+        entrypoints.update({name: {"address": f":{port}", "asDefault": False,
+                                  "http": {"sanitizePath": True}}
+                            for name, port in private_ports.items()})
     return {
         "global": {"checkNewVersion": False, "sendAnonymousUsage": False},
         "api": {"dashboard": bool(edge.get("dashboard"))},
@@ -80,9 +89,14 @@ def compose_service(node: dict[str, Any], image: str) -> dict[str, Any]:
     }
 
 
-def compose_document(node: dict[str, Any], image: str) -> dict[str, Any]:
+def compose_document(
+    node: dict[str, Any], image: str, private_ports: dict[str, int] | None = None,
+) -> dict[str, Any]:
     edge = node["edge"]
     compose: dict[str, Any] = {"services": {"traefik": compose_service(node, image)}}
+    compose["services"]["traefik"]["ports"].extend(
+        f"127.0.0.1:{port}:{port}" for port in (private_ports or {}).values()
+    )
     if edge.get("docker_network"):
         # Join the existing network that Authelia and the bridges already use.
         compose["networks"] = {edge["docker_network"]: {"external": True}}
@@ -115,6 +129,33 @@ def _upstream_url(upstream: dict[str, Any], edge: dict[str, Any]) -> str:
 
 def _load_balancer(url: str) -> dict[str, Any]:
     return {"loadBalancer": {"passHostHeader": True, "servers": [{"url": url}]}}
+
+
+def private_ports(data: dict, node_name: str) -> dict[str, int]:
+    spec = data.get("tailnet_services", {})
+    return {f"tailnet-{app}": spec[app]["port"] for app in TAILNET_APPS} if spec.get("node") == node_name else {}
+
+
+def _private_rule(host: str, route: dict) -> str:
+    path = route["path"]
+    matcher = f"Path(`{path}`)"
+    if route["match"] == "subtree":
+        matcher = f"({matcher} || PathPrefix(`{path}/`))"
+    origin = f"Header(`Origin`, `https://{host}`)"
+    upgrade = "HeaderRegexp(`Upgrade`, `(?i)^websocket$`)"
+    if not route["websocket"]:
+        origin = f"(!HeaderRegexp(`Origin`, `.+`) || {origin})"
+        upgrade = "!HeaderRegexp(`Upgrade`, `.+`)"
+    return f"Host(`{host}`) && {matcher} && Method(`{route['method']}`) && {origin} && {upgrade}"
+
+
+def _forward_auth(definition: dict) -> dict:
+    return {"forwardAuth": {
+        "address": definition["address"],
+        "trustForwardHeader": definition.get("trust_forward_header", True),
+        "maxResponseBodySize": 1048576,
+        "authResponseHeaders": definition.get("auth_response_headers", []),
+    }}
 
 
 def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
@@ -233,14 +274,7 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
                     "middlewares": base + list(route.get("middlewares", [])),
                 }
         for auth_name, definition in sorted(service.get("forward_auth", {}).items()):
-            middlewares[auth_name] = {
-                "forwardAuth": {
-                    "address": definition["address"],
-                    "trustForwardHeader": definition.get("trust_forward_header", True),
-                    "maxResponseBodySize": 1048576,
-                    "authResponseHeaders": definition.get("auth_response_headers", []),
-                }
-            }
+            middlewares[auth_name] = _forward_auth(definition)
         mcp = public.get("oauth_mcp")
         if mcp:
             services[f"{name}-mcp"] = _load_balancer(_upstream_url(mcp["upstream"], edge))
@@ -262,6 +296,34 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
                     "middlewares": ["edge-rate-limit", "edge-strip-identity", "edge-secure-headers"],
                 }
 
+    if private_ports(data, node_name):
+        for app in TAILNET_APPS:
+            selected = data["tailnet_services"][app]
+            host = selected["hostname"]
+            service = data["services"][app]
+            targets = tailnet_targets(service)
+            path_routes = {route["name"]: route for route in service.get("path_routes", [])}
+            for row in selected["routes"]:
+                key = f"tailnet-{app}-{row['priority']}"
+                path_route = path_routes.get(row["target"], {})
+                headers = (service["public"] if row["target"] == "root" else path_route).get("headers")
+                headers_name = "edge-secure-headers"
+                if headers:
+                    headers_name = f"{key}-headers"
+                    middlewares[headers_name] = {"headers": headers}
+                chain = protected_chain(host, headers_name)
+                for index, auth in enumerate(path_route.get("middlewares", [])):
+                    auth_name = f"{key}-auth-{index}"
+                    middlewares[auth_name] = _forward_auth(service["forward_auth"][auth])
+                    chain.append(auth_name)
+                services[key] = _load_balancer(_upstream_url(targets[row["target"]], edge))
+                routers[key] = {
+                    "rule": _private_rule(host, row),
+                    "entryPoints": [f"tailnet-{app}"],
+                    "priority": row["priority"],
+                    "service": key,
+                    "middlewares": chain,
+                }
     return {"http": {"routers": routers, "services": services, "middlewares": middlewares}}
 
 
@@ -411,6 +473,9 @@ def authelia_access_rules(data: dict[str, Any], node_name: str) -> list[dict[str
         if public.get("enabled") and public.get("edge_node") == node_name and auth.get("provider") == "authelia":
             for host in [public["hostname"], *public.get("aliases", [])]:
                 rules[host] = auth["policy"]
+    if private_ports(data, node_name):
+        for app in TAILNET_APPS:
+            rules[data["tailnet_services"][app]["hostname"]] = data["services"][app]["public"]["auth"]["policy"]
     return [{"domain": domain, "policy": policy} for domain, policy in sorted(rules.items())]
 
 

@@ -17,6 +17,7 @@ import yaml
 from .model import Inventory, InventoryError
 from .render import tree_digest
 
+_READ_INSTALLED = object()
 
 @dataclass(frozen=True)
 class DeploymentPlan:
@@ -34,7 +35,10 @@ class DeploymentPlan:
         return asdict(self)
 
 
-def build_plan(inventory: Inventory, rendered_dir: str | Path, node_name: str) -> DeploymentPlan:
+def build_plan(
+    inventory: Inventory, rendered_dir: str | Path, node_name: str, *,
+    observed_digest: object = _READ_INSTALLED,
+) -> DeploymentPlan:
     if node_name not in inventory.nodes:
         raise InventoryError(f"Unknown node: {node_name}")
     node = inventory.nodes[node_name]
@@ -46,7 +50,9 @@ def build_plan(inventory: Inventory, rendered_dir: str | Path, node_name: str) -
         raise InventoryError(f"Rendered node directory is missing: {source}")
     mode = deploy.get("mode", "local")
     destination = deploy["root"]
-    current_digest = _current_digest(node, destination, mode)
+    current_digest = _current_digest(node, destination, mode) if observed_digest is _READ_INSTALLED else observed_digest
+    if current_digest is not None and not isinstance(current_digest, str):
+        raise InventoryError("Invalid installed tree observation")
     desired_digest = tree_digest(source)
     return DeploymentPlan(
         node=node_name,

@@ -15,6 +15,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 EPHEMERAL_PORT_MIN = 32768
 EPHEMERAL_PORT_MAX = 60999
 IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+TAILNET_APPS = ("screenshot-to-code", "ollama")
 INLINE_SECRET_KEYS = {
     "api_key",
     "client_secret",
@@ -127,12 +128,83 @@ def _semantic_errors(data: dict[str, Any]) -> list[str]:
                     problems.append(f"{route_path}.middlewares: undefined service forward-auth {middleware!r}")
 
     problems.extend(_tunnel_edge_errors(data))
+    if "tailnet_services" in data:
+        problems.extend(_tailnet_service_errors(data))
     problems.extend(_inline_secret_errors(data))
     return problems
 
 
 def edge_mode(node: dict[str, Any]) -> str:
     return node.get("edge", {}).get("mode", "direct")
+
+
+def tailnet_targets(service: dict) -> dict:
+    return {"root": service["upstream"], **{
+        route["name"]: route["upstream"] for route in service.get("path_routes", [])
+    }}
+
+
+def _tailnet_service_errors(data: dict) -> list[str]:
+    spec = data["tailnet_services"]
+    node_name = spec["node"]
+    node = data["nodes"].get(node_name, {})
+    edge = node.get("edge", {})
+    if edge_mode(node) != "tunnel" or not edge.get("authelia") or not edge.get("entrypoints"):
+        return ["tailnet_services.node: requires an existing authenticated tunnel edge"]
+    problems = []
+    entrypoints = edge["entrypoints"]
+    published = {entry["port"] for entry in entrypoints.values()}
+    occupied_names = set(entrypoints)
+    hostnames = {
+        host.lower()
+        for publication in [
+            edge["authelia"], edge.get("dashboard", {}),
+            *(service.get("public", {}) for service in data["services"].values()),
+        ]
+        for host in (publication.get("hostname", ""), *publication.get("aliases", []))
+    }
+    for service in data["services"].values():
+        upstreams = [service["upstream"], *(route["upstream"] for route in service.get("path_routes", []))]
+        if mcp := service.get("public", {}).get("oauth_mcp"):
+            upstreams.append(mcp["upstream"])
+        for upstream in upstreams:
+            if upstream["node"] == node_name and (bridge := upstream.get("bridge")):
+                published.update({upstream["port"], bridge["port"]})
+    for name in TAILNET_APPS:
+        path = f"tailnet_services.{name}"
+        item = spec[name]
+        host = item["hostname"]
+        entrypoint = f"tailnet-{name}"
+        if (host in hostnames or any(len(part) > 63 or not part[0].isalnum() or not part[-1].isalnum()
+                                    for part in host.split("."))):
+            problems.append(f"{path}.hostname: must name a dedicated Tailscale Service")
+        hostnames.add(host)
+        if item["port"] in published or entrypoint in occupied_names:
+            problems.append(f"{path}.port: must use a dedicated new entrypoint and port")
+        published.add(item["port"])
+        service = data["services"].get(name)
+        auth = (service or {}).get("public", {}).get("auth", {})
+        if auth.get("provider") != "authelia" or auth.get("policy") not in ("one_factor", "two_factor"):
+            problems.append(f"{path}: requires the service's existing protected authentication policy")
+        if not service:
+            continue
+        if any(route["name"] == "root" for route in service.get("path_routes", [])):
+            problems.append(f"{path}: root is reserved for the service upstream")
+        targets = tailnet_targets(service)
+        priorities = set()
+        for route in item["routes"]:
+            target = targets.get(route["target"], {})
+            bridge = target.get("bridge", {})
+            if target.get("node") != node_name or not bridge or bridge.get("requires_unit"):
+                problems.append(f"{path}.routes: requires a managed bridge directly to the named service")
+            if (route["priority"] in priorities or any(part in (".", "..") for part in route["path"].split("/"))
+                    or (route["match"] == "subtree" and route["path"].endswith("/"))
+                    or (name == "ollama" and (route["match"] != "exact" or route["path"] == "/"
+                                             or route["websocket"]))
+                    or (route["websocket"] and (route["method"] != "GET" or route["match"] != "exact"))):
+                problems.append(f"{path}.routes: requires a bounded route and unique priority")
+            priorities.add(route["priority"])
+    return problems
 
 
 def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
@@ -225,10 +297,12 @@ def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
                     )
         for path, upstream in upstreams:
             bridge = upstream.get("bridge")
+            tailnet = data.get("tailnet_services", {})
+            tailnet_bridge = service_name in TAILNET_APPS and tailnet.get("node") == upstream["node"]
             loopback = upstream["host"] in ("127.0.0.1", "localhost", "::1")
             if tunnel and loopback and not bridge:
                 problems.append(f"{path}.bridge: a loopback upstream needs a bridge socket on a tunnel edge")
-            if bridge and not tunnel:
+            if bridge and not tunnel and not tailnet_bridge:
                 problems.append(f"{path}.bridge: bridges are rendered only for tunnel edges")
             if bridge and (upstream["scheme"] != "http" or upstream["host"] not in ("127.0.0.1", "::1")):
                 problems.append(
