@@ -255,7 +255,9 @@ class TailnetInventoryRenderTests(TestCase):
             root = Path(scratch)
             path = root / "inventory.yaml"
             path.write_text(yaml.safe_dump(self.example))
-            original = describe_tailnet_listeners(load_inventory(path))["listeners"][0]
+            baseline = load_inventory(path)
+            original = describe_tailnet_listeners(baseline)["listeners"][0]
+            render_inventory(baseline, root / "baseline", approval=self.approval)
             before = original["listener"]["routes"]["Host(`browser.example.net`) && PathPrefix(`/guacamole`)"]
             self.example["services"]["browser"]["path_routes"][0]["upstream"]["port"] = 19084
             path.write_text(yaml.safe_dump(self.example))
@@ -274,6 +276,20 @@ class TailnetInventoryRenderTests(TestCase):
             self.approval_record["services"][0]["listener_sha256"] = changed["listener_sha256"]
             approval = OptionAApproval.from_record(self.approval_record, "d" * 64)
             render_inventory(inventory, output, approval=approval)
+            unit_names = ("viewer-fixture.socket", "viewer-fixture.service")
+            for route, rendered in ((before, root / "baseline"), (after, output)):
+                units = rendered / "nodes" / "edge" / "systemd"
+                expected = {name: hashlib.sha256((units / name).read_bytes()).hexdigest() for name in unit_names}
+                self.assertEqual(route["backend_chain"][0]["unit_sha256"], expected)
+
+    def test_refuses_direct_declaration_of_a_generated_bridge_socket(self):
+        browser = self.example["services"]["browser"]
+        path = browser["path_routes"][0]["upstream"]
+        for host in ("198.51.100.1", "gateway.example.net"):
+            with self.subTest(host=host):
+                path.update(host=host, port=19120)
+                path.pop("bridge", None)
+                self.assert_scope_refused("effective_listener_terminal_is_rendered_socket")
 
     def test_refuses_unqualified_external_relay_behind_bridge(self):
         bridge = self.example["services"]["browser"]["path_routes"][0]["upstream"]["bridge"]

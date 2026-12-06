@@ -6,8 +6,10 @@ import os
 import re
 import shutil
 from dataclasses import asdict
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -251,7 +253,7 @@ def _effective_listener(
         routes[rule] = {
             "name": name, "owner": binding.service, "router": router, "backend": backend,
             "backend_owner": routing.backend_owners[backend_name], "middlewares": middleware,
-            "backend_chain": _backend_chain(upstream, node, binding.service, bridges, bridge_owners),
+            "backend_chain": _backend_chain(upstream, backend, node, binding.service, bridges, bridge_owners),
         }
     if paths != set(binding.paths):
         raise BindingPlanError("effective_listener_paths_mismatch")
@@ -265,7 +267,8 @@ def _effective_listener(
 
 
 def _backend_chain(
-    upstream: dict, node: dict, owner: str, bridges: dict[str, str], bridge_owners: dict[str, str | None],
+    upstream: dict, backend: dict, node: dict, owner: str, bridges: dict[str, str],
+    bridge_owners: dict[str, str | None],
 ) -> list[dict]:
     hops: list[dict] = []
     bridge = upstream.get("bridge")
@@ -281,11 +284,41 @@ def _backend_chain(
             "listen_host": node["edge"]["docker_gateway"], "listen_port": bridge["port"],
             "unit_sha256": {name: hashlib.sha256(body.encode()).hexdigest() for name, body in pair.items()},
         })
+    terminal_host, terminal_port = upstream["host"], upstream["port"]
+    if not bridge:
+        endpoint = urlsplit(backend["loadBalancer"]["servers"][0]["url"])
+        if endpoint.hostname is None or endpoint.port is None:
+            raise BindingPlanError("effective_listener_terminal_backend_unqualified")
+        terminal_host, terminal_port = endpoint.hostname, endpoint.port
+    if _matches_rendered_socket(terminal_host, terminal_port, bridges):
+        raise BindingPlanError("effective_listener_terminal_is_rendered_socket")
     hops.append({
         "kind": "terminal", "owner": owner,
         **{key: upstream[key] for key in ("node", "scheme", "host", "port", "port_source")},
     })
     return hops
+
+
+def _matches_rendered_socket(host: str, port: int, bridges: dict[str, str]) -> bool:
+    """Hold if a purported terminal endpoint can reach a generated bridge socket."""
+    for name, unit in bridges.items():
+        if not name.endswith(".socket"):
+            continue
+        for directive in unit.splitlines():
+            if not directive.startswith("ListenStream="):
+                continue
+            listen_host, _, listen_port = directive.removeprefix("ListenStream=").rpartition(":")
+            if listen_port != str(port):
+                continue
+            try:
+                listen_ip = ip_address(listen_host.strip("[]"))
+                terminal_ip = ip_address(host)
+            except ValueError:
+                # Without a literal address, a same-port name could alias the socket.
+                return True
+            if listen_ip.is_unspecified or terminal_ip == listen_ip:
+                return True
+    return False
 
 
 def _check_safety(node_name: str, static: dict[str, Any], dynamic: dict[str, Any]) -> None:
