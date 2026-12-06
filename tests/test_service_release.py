@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -15,6 +18,7 @@ from agent_homelab.render import render_inventory, tree_digest
 from agent_homelab.service_release import (
     AuthorityProof,
     Observation,
+    ServiceAcceptanceError,
     WriteProof,
     _digest,
     apply_next,
@@ -133,6 +137,7 @@ class FakeAuthority:
         self.closed = False
         self.drift_in_grant_write = False
         self.windows_fail = False
+        self.failed_route_case = None
         self.access_fail = False
         self.drift_after = None
         self.proof_fail = None
@@ -154,10 +159,23 @@ class FakeAuthority:
     def windows_routes(self, observation):
         if self.windows_fail:
             return {}
-        return {name: {"hostname": route["hostname"], "origin": route["origin"], "instance": observation.instance,
-                       "routes_sha256": _digest(route["routes"]), "authenticated_routes_verified": True,
-                       "default_deny_verified": True}
-                for name, route in self.plan["evidence"]["routes"].items()}
+        evidence = {}
+        for name, route in self.plan["evidence"]["routes"].items():
+            observations = {}
+            for key, row in route["routes"].items():
+                refusals = dict.fromkeys((
+                    "wrong_service_hostname", "wrong_proxy_authority", "unknown_method", "unknown_path",
+                    "wrong_rewrite", "sibling_hostname", "retained_hostname",
+                ), "denied")
+                if self.failed_route_case == ("missing", name):
+                    del refusals["wrong_proxy_authority"]
+                elif self.failed_route_case and self.failed_route_case[1] == name:
+                    refusals[self.failed_route_case[0]] = "allowed"
+                observations[key] = {"route_sha256": _digest(row), "observed_proxy_authority": route["hostname"],
+                                     "authenticated_flow": "allowed", "refusals": refusals}
+            evidence[name] = {"hostname": route["hostname"], "origin": route["origin"],
+                              "instance": observation.instance, "routes": observations}
+        return evidence
 
     def access_readback(self, observation):
         allowed = self.plan["devices"] if observation.state["policy"] != POLICY else []
@@ -362,26 +380,88 @@ def test_full_round_trip_keeps_authority_through_propagated_denial(transaction):
     assert authority.closed
 
 
-@pytest.mark.parametrize("failure", ["readback", "lineage", "propagation"])
+@pytest.mark.parametrize("failure", ["readback", "lineage"])
 def test_uncertain_effect_holds_and_cannot_be_retried(transaction, failure):
     plan, authority, digest = transaction
-    grants = failure == "propagation"
-    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1) if grants else []
     if failure == "readback":
         authority.drift_after = "recreate"
-    elif failure == "lineage":
-        authority.proof_fail = "recreate"
     else:
-        authority.access_fail = True
+        authority.proof_fail = "recreate"
     with pytest.raises(PolicyError, match="SERVICE_WRITE_UNCERTAIN"):
-        apply_next(plan, authority, receipts, approved_sha256=digest)
+        apply_next(plan, authority, [], approved_sha256=digest)
     writes = list(authority.effects)
     with pytest.raises(PolicyError):
-        apply_next(plan, authority, receipts, approved_sha256=digest)
+        apply_next(plan, authority, [], approved_sha256=digest)
     assert authority.effects == writes and not authority.closed
-    if grants:
-        with pytest.raises(PolicyError, match="SERVICE_UNCERTAIN_APPLY_HELD"):
-            rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+
+
+def test_confirmed_grant_can_be_withdrawn_after_failed_propagation(transaction):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1)
+    authority.access_fail = True
+    with pytest.raises(ServiceAcceptanceError) as grant:
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    receipts.append(grant.value.receipt)
+    assert authority.effects[-1] == "grants" and not authority.closed
+    with pytest.raises(ServiceAcceptanceError) as withdrawal:
+        rollback_next(plan, authority, receipts, [], approved_sha256=digest)
+    reversals = [withdrawal.value.receipt]
+    assert authority.effects[-1] == "undo-grants" and authority.observation.state["policy"] == POLICY
+    with pytest.raises(PolicyError, match="SERVICE_ACCESS_READBACK_UNQUALIFIED"):
+        rollback_next(plan, authority, receipts, reversals, approved_sha256=digest)
+    assert authority.effects[-1] == "undo-grants" and not authority.closed
+    authority.access_fail = False
+    for _ in receipts[1:]:
+        reversals.append(rollback_next(plan, authority, receipts, reversals, approved_sha256=digest))
+    finish_withdrawal(plan, authority, receipts, reversals, approved_sha256=digest)
+    assert authority.closed and authority.observation.state == plan["baseline"]
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "wrong_service_hostname", "wrong_proxy_authority", "unknown_method", "unknown_path", "wrong_rewrite",
+    "sibling_hostname", "retained_hostname",
+])
+def test_each_refusal_case_must_pass_before_grants(transaction, case):
+    plan, authority, digest = transaction
+    receipts = advance(plan, authority, digest, len(plan["stages"]) - 1)
+    authority.failed_route_case = (case, "ollama")
+    with pytest.raises(PolicyError, match="SERVICE_WINDOWS_ROUTE_UNQUALIFIED"):
+        apply_next(plan, authority, receipts, approved_sha256=digest)
+    assert "grants" not in authority.effects
+
+
+@pytest.mark.parametrize("kind", ["routers", "services"])
+def test_non_health_incumbent_mismatch_cannot_prepare_recreation(example, saved, tmp_path, kind):
+    graph = saved["traefik"]["runtime"]["http"][kind]
+    name = next(name for name in graph if name != "agent-homelab-health")
+    graph[name]["drift"] = "changed"
+    inv = save_inventory(tmp_path, example)
+    with pytest.raises(PolicyError, match="SERVICE_INCUMBENT_GRAPH_DRIFT"):
+        inspect_services(inv, saved, tmp_path / "drifted-render")
+
+
+def test_changed_rendered_incumbent_cannot_prepare_recreation(example, saved, tmp_path, monkeypatch):
+    def render_with_changed_incumbent(inventory, directory):
+        render_inventory(inventory, directory)
+        path = directory / "nodes" / "edge" / "traefik" / "dynamic" / "services.yaml"
+        document = yaml.safe_load(path.read_text())
+        document["http"]["services"]["authelia"]["loadBalancer"]["servers"][0]["url"] = "http://wrong.example.net"
+        path.write_text(yaml.safe_dump(document))
+
+    monkeypatch.setattr("agent_homelab.service_release.render_inventory", render_with_changed_incumbent)
+    with pytest.raises(PolicyError, match="SERVICE_INCUMBENT_GRAPH_DRIFT"):
+        inspect_services(save_inventory(tmp_path, example), saved, tmp_path / "changed-render")
+
+
+def test_private_reader_refuses_fifo_without_waiting(tmp_path):
+    tmp_path.chmod(0o700)
+    fifo = tmp_path / "private-input"
+    os.mkfifo(fifo, 0o600)
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys; from agent_homelab.tailscale_policy import _private_read;"
+         " _private_read(sys.argv[1])", str(fifo)], capture_output=True, text=True, timeout=5, check=False,
+    )
+    assert result.returncode != 0 and "PRIVATE_FILE_UNSAFE" in result.stderr
 
 
 def test_stale_rollback_refuses_a_new_equivalent_observation(transaction):

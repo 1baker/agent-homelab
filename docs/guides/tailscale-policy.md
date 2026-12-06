@@ -190,7 +190,9 @@ Traefik health and Windows Serve handlers.
 The offline commands produce files for review. The guarded effect interface
 requires separately qualified authority that excludes alternate approvers and
 checks both host sets and the policy version inside the write boundary. The
-interface reserves effects durably, requires write-linked readback, and keeps
-authority held until grant withdrawal and propagated denial are verified.
+interface reserves effects durably and stores verified write lineage before
+testing access propagation. A confirmed write whose access check fails carries
+its receipt so the operator can withdraw it. The authority stays held until
+withdrawal and propagated denial are verified.
 An uncertain write requires read-only reconciliation. This release remains
 held while there is no qualified effect adapter or provider evidence.

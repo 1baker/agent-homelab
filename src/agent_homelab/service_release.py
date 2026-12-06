@@ -12,6 +12,8 @@ from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Protocol
 
+import yaml
+
 from . import tunnel_edge
 from .deploy import build_plan
 from .model import TAILNET_APPS, Inventory, tailnet_targets, validate_inventory
@@ -26,6 +28,10 @@ _TAG = re.compile(r"tag:[a-z][a-z0-9-]*")
 _ACCOUNT = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
 _TAILNET_NETWORKS = (ip_network("100.64.0.0/10"), ip_network("fd7a:115c:a1e0::/48"))
 _EXCLUSION = frozenset({"admin_roles", "console", "api_oauth", "automation", "delegation", "auto_approval"})
+_ROUTE_REFUSALS = (
+    "wrong_service_hostname", "wrong_proxy_authority", "unknown_method", "unknown_path", "wrong_rewrite",
+    "sibling_hostname", "retained_hostname",
+)
 
 
 def _digest(value: object) -> str:
@@ -56,22 +62,30 @@ def _selected(data: dict) -> dict:
     return {name: spec[name] for name in TAILNET_APPS}
 
 
-def _runtime_candidate(data: dict, baseline: dict) -> tuple[dict, dict]:
+def _runtime_candidate(data: dict, baseline: dict, node_dir: Path) -> tuple[dict, dict]:
     """Extend a complete normalized incumbent API observation with the ordinary render."""
     node_name = data["tailnet_services"]["node"]
-    node = data["nodes"][node_name]
     selected = _selected(data)
     ports = tunnel_edge.private_ports(data, node_name)
-    static = tunnel_edge.static_config(node, ports)
-    dynamic = tunnel_edge.dynamic_config(data, node_name)["http"]
-    units = tunnel_edge.bridge_units(data, node_name)
+    static = yaml.safe_load((node_dir / "traefik" / "traefik.yaml").read_bytes())
+    rendered = yaml.safe_load((node_dir / "traefik" / "dynamic" / "services.yaml").read_bytes())
+    dynamic = rendered["http"]
+    compose = yaml.safe_load((node_dir / "compose.yaml").read_bytes())
+    expected_publications = tunnel_edge.compose_service(data["nodes"][node_name], "")["ports"]
+    expected_publications += [f"127.0.0.1:{port}:{port}" for port in ports.values()]
+    _require(
+        compose["services"]["traefik"]["ports"] == expected_publications
+        and static == tunnel_edge.static_config(data["nodes"][node_name], ports),
+        "SERVICE_RENDERED_PUBLICATION_DRIFT",
+    )
 
     _require(set(baseline) == {"entrypoints", "http", "tcp", "udp"}, "SERVICE_API_UNQUALIFIED")
     _require(set(baseline["http"]) == {"routers", "services", "middlewares"}, "SERVICE_API_UNQUALIFIED")
     _require(not (ports.keys() & baseline["entrypoints"].keys()), "SERVICE_INCUMBENT_ENTRYPOINT")
-    legacy_health = tunnel_edge.dynamic_config(
+    incumbent = tunnel_edge.dynamic_config(
         {key: value for key, value in data.items() if key != "tailnet_services"}, node_name
-    )["http"]["routers"]["agent-homelab-health"]
+    )["http"]
+    legacy_health = incumbent["routers"]["agent-homelab-health"]
     health = baseline["http"]["routers"].get("agent-homelab-health", {})
     _require(
         all(health.get(key) == value for key, value in legacy_health.items()) and health.get("status") == "enabled",
@@ -84,6 +98,16 @@ def _runtime_candidate(data: dict, baseline: dict) -> tuple[dict, dict]:
                 and set(router["entryPoints"]) <= set(baseline["entrypoints"]),
                 "SERVICE_IMPLICIT_OR_UNKNOWN_ROUTER",
             )
+    incumbent_api = deepcopy(incumbent)
+    for router in incumbent_api["routers"].values():
+        router["status"] = "enabled"
+    incumbent_static = tunnel_edge.static_config(data["nodes"][node_name])["entryPoints"]
+    _require(
+        baseline["http"] == incumbent_api and baseline["entrypoints"] == incumbent_static
+        and baseline["tcp"] == baseline["udp"] == {"routers": {}}
+        and set(rendered) == {"http"},
+        "SERVICE_INCUMBENT_GRAPH_DRIFT",
+    )
 
     expected = deepcopy(baseline)
     for name, port in ports.items():
@@ -100,7 +124,10 @@ def _runtime_candidate(data: dict, baseline: dict) -> tuple[dict, dict]:
             upstream = target_map[row["target"]]
             bridge = upstream["bridge"]
             bridge_name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
-            files = {f"{bridge_name}.{kind}": units[f"{bridge_name}.{kind}"] for kind in ("socket", "service")}
+            files = {
+                filename: (node_dir / "systemd" / filename).read_text()
+                for filename in (f"{bridge_name}.socket", f"{bridge_name}.service")
+            }
             _require(
                 f"ExecStart=/usr/lib/systemd/systemd-socket-proxyd {tunnel_edge.bridge_target(upstream)}"
                 in files[f"{bridge_name}.service"].splitlines(),
@@ -126,6 +153,10 @@ def _runtime_candidate(data: dict, baseline: dict) -> tuple[dict, dict]:
     for key, router in dynamic["routers"].items():
         if set(router["entryPoints"]) & ports.keys():
             _require(any(key in entry["routes"] for entry in route_evidence.values()), "SERVICE_FOREIGN_ROUTER")
+    rendered_http = deepcopy(dynamic)
+    for router in rendered_http["routers"].values():
+        router["status"] = "enabled"
+    _require(rendered_http == expected["http"], "SERVICE_INCUMBENT_GRAPH_DRIFT")
     return expected, route_evidence
 
 
@@ -204,15 +235,16 @@ def inspect_services(inventory: Inventory, baseline: dict, rendered_dir: Path) -
         installed = baseline["traefik"]["installed_sha256"]
         _require(_SHA.fullmatch(installed) is not None, "SERVICE_INSTALLED_TREE_UNVERIFIED")
         _require(not rendered_dir.exists(), "SERVICE_RENDER_DIRECTORY_EXISTS")
-        expected, routes = _runtime_candidate(data, baseline["traefik"]["runtime"])
         render_inventory(inventory, rendered_dir)
-        deploy = build_plan(inventory, rendered_dir, data["tailnet_services"]["node"], observed_digest=installed)
+        node_name = data["tailnet_services"]["node"]
+        expected, routes = _runtime_candidate(data, baseline["traefik"]["runtime"], rendered_dir / "nodes" / node_name)
+        deploy = build_plan(inventory, rendered_dir, node_name, observed_digest=installed)
         _require(deploy.changed, "SERVICE_NO_RENDER_CHANGE")
         deployment = deploy.to_dict()
         deployment.pop("source")
         return {"tailnet": tailnet, "host": host, "records": records, "routes": routes,
                 "deployment": deployment, "runtime": expected, "baseline_sha256": _digest(baseline)}
-    except (KeyError, TypeError, ValueError, AttributeError, RenderError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, RenderError, yaml.YAMLError) as exc:
         if isinstance(exc, PolicyError):
             raise
         raise PolicyError("SERVICE_INPUT_UNQUALIFIED") from exc
@@ -309,6 +341,14 @@ class WriteProof:
     policy_etag: str
 
 
+class ServiceAcceptanceError(PolicyError):
+    """A confirmed owned effect missed its post-write acceptance check."""
+
+    def __init__(self, receipt: dict):
+        super().__init__("SERVICE_WRITE_CONFIRMED_ACCEPTANCE_FAILED")
+        self.receipt = receipt
+
+
 class ExclusiveSession(Protocol):
     """Provider-enforced authority spanning approvals and any active grants.
 
@@ -365,9 +405,16 @@ def _observe(session: ExclusiveSession, expected: dict, version: dict) -> Observ
 def _release_prerequisites(session, plan, observation, action):
     if action in {"stage", "grants"}:
         expected = {
-            name: {"hostname": route["hostname"], "origin": route["origin"], "instance": observation.instance,
-                   "routes_sha256": _digest(route["routes"]), "authenticated_routes_verified": True,
-                   "default_deny_verified": True}
+            name: {
+                "hostname": route["hostname"], "origin": route["origin"], "instance": observation.instance,
+                "routes": {
+                    key: {
+                        "route_sha256": _digest(row), "observed_proxy_authority": route["hostname"],
+                        "authenticated_flow": "allowed", "refusals": dict.fromkeys(_ROUTE_REFUSALS, "denied"),
+                    }
+                    for key, row in route["routes"].items()
+                },
+            }
             for name, route in plan["evidence"]["routes"].items()
         }
         _require(session.windows_routes(observation) == expected, "SERVICE_WINDOWS_ROUTE_UNQUALIFIED")
@@ -410,17 +457,26 @@ def _transition(session, plan, store, fence, name, action, current, desired):
             and _proof(session, plan["binding"]) == fence,
             "SERVICE_WRITE_READBACK_MISMATCH",
         )
-        if action in ("grants", "undo-grants"):
-            if action == "grants":
-                _release_prerequisites(session, plan, applied, action)
-            _verify_access(session, plan, applied, active=action == "grants")
         return {"applied_etag": _digest(applied.state), "applied_generation": applied.generation,
                 "policy_etag": applied.policy_etag, "instance": applied.instance}
 
-    return journal_write(store, name, {
+    receipt = journal_write(store, name, {
         "action": action, "fence": fence.serial, "prior_generation": current.generation,
         "prior_policy_etag": current.policy_etag, "prior_etag": _digest(current.state),
     }, write)
+    if action in ("grants", "undo-grants"):
+        try:
+            applied = _observe(session, desired, _applied_version(receipt))
+            if action == "grants":
+                _release_prerequisites(session, plan, applied, action)
+            _verify_access(session, plan, applied, active=action == "grants")
+            store.write(name, "acceptance", {
+                "operation_id": receipt["operation_id"], "generation": receipt["applied_generation"],
+                "access": "active" if action == "grants" else "withdrawn",
+            })
+        except Exception as exc:
+            raise ServiceAcceptanceError(receipt) from exc
+    return receipt
 
 
 def _applied_version(receipt: dict) -> dict:
@@ -468,6 +524,8 @@ def rollback_next(
         before = plan["stages"][index]["state"]
         version = _applied_version((reversals or receipts)[-1])
         current = _observe(session, before, version)
+        if reversals and reversals[0]["action"] == "undo-grants":
+            _verify_access(session, plan, current, active=False)
         desired = plan["stages"][index - 1]["state"] if index else plan["baseline"]
         return _transition(session, plan, store, fence, f"undo-{index}",
                            "undo-" + plan["stages"][index]["action"], current, desired)
