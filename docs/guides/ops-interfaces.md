@@ -30,8 +30,9 @@ Both ends compare the same epoch seconds. The reader accepts age 0 through 300
 seconds inclusive. The publisher also checks freshness and the narrower
 deadline of any time-limited evidence before publication. A previously fresh
 record ages out. Readers treat a clock mismatch as unqualified and retain
-independent protections. See the [record parser and freshness checks](../../src/agent_homelab/agent_wake.py)
-and [Windows worker](../../src/agent_homelab/agent_wake_windows_worker.py).
+independent protections. See the [snapshot reader](../../src/agent_homelab/agent_wake_reader.py),
+[record parser and freshness checks](../../src/agent_homelab/agent_wake.py),
+and [Windows task binding and attestation](../../src/agent_homelab/agent_wake_windows_task.py).
 
 ## Service requirements and inventory
 
@@ -40,14 +41,18 @@ address and port with provenance, required clients and routes, existing
 authentication requirements, and available health evidence. A request should
 identify the exact source revision or fixture digest and flag unknown operands.
 
-Agent Homelab owns the selection and validates the result under the
-[inventory schema](../../src/agent_homelab/homelab.schema.json) and its semantic
-checks. The handoff back to Ops identifies the inventory revision or digest,
-the rendered node tree and its digest, and the deployment plan with its exact
-destination and prior tree reference. Ops checks those references and its
-service requirements before accepting the handoff. Missing port provenance,
-an incompatible protocol or an unverified preimage holds the affected handoff.
-A successful fixture or offline plan does not qualify a live endpoint.
+Agent Homelab owns the selection and validates the result under
+`schema_version: 1` of the [inventory schema](../../src/agent_homelab/homelab.schema.json)
+and its semantic checks. The generated plan records the destination, desired
+rendered tree digest, and previously observed destination digest if available.
+The inventory owner separately supplies the exact inventory revision or
+digest and a verified rollback reference for the previous tree. That reference
+identifies the retained artifact or backup, its digest, and the destination
+it restores. An observed digest alone does not establish that the previous
+bytes are available to restore. Ops checks those references and its service
+requirements before accepting the handoff. Missing port provenance, an
+incompatible protocol, or an unverified preimage holds the affected handoff.
+An offline plan does not qualify a live endpoint.
 
 ## Compatibility and rollback
 
@@ -58,8 +63,18 @@ duplicate-key and UNKNOWN wake cases for each pair. For the inventory
 handoff, exercise one valid synthetic route and verify refusal of missing port
 provenance. Both owners record their results against the exact source revisions.
 
-An independent rollback is eligible only within the matrix of exact pairs
-that passed. Before an operational rollback, separately verify the installed
+The synthetic source compatibility window recorded on 2026-12-06 consists
+of these four exact pairs. Each passed the wake and inventory cases above.
+
+| Ops producer revision | Agent Homelab consumer revision | Source result |
+| --- | --- | --- |
+| `ec8f1c86b978780be902d02dc5172911877b5bb4` | `8507f5c5f10b4ac0bd3098ee87d80252495ec610` | Pass |
+| `ec8f1c86b978780be902d02dc5172911877b5bb4` | `bb80b4ce24c4fc55f9dfa0bf5d0f41dbf6d6ea3d` | Pass |
+| `e2bb93e5818e8d846e9f1c6a83917f81737ce69a` | `8507f5c5f10b4ac0bd3098ee87d80252495ec610` | Pass |
+| `e2bb93e5818e8d846e9f1c6a83917f81737ce69a` | `bb80b4ce24c4fc55f9dfa0bf5d0f41dbf6d6ea3d` | Pass |
+
+These are source results. Installed rollback is unqualified. Before an
+operational rollback, separately verify the installed
 artifacts and runtime bindings for the actual pair, plus any network or
 deployment preimages. Keep the rollback hold when those pins or checks
 are missing. For a wire-shape change, review the new version and an explicit
