@@ -319,6 +319,19 @@ def test_serve_inventory_refuses_hostname_upstream(example, tmp_path, host):
         inventory(tmp_path, example)
 
 
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "::ffff:0.0.0.0", "127.0.0.2"])
+def test_serve_inventory_requires_specific_upstream(example, tmp_path, host):
+    example["services"]["private"] = {
+        "upstream": {"node": "edge", "scheme": "http", "host": host, "port": 9411,
+                     "port_source": "synthetic private application"},
+    }
+    if host == "127.0.0.2":
+        assert inspect_serve(inventory(tmp_path, example))["routes"]
+    else:
+        with pytest.raises(InventoryError, match=r"services\.private\.upstream\.host: .*unspecified IP"):
+            inventory(tmp_path, example)
+
+
 @pytest.mark.parametrize("host", [
     "127.0.0.1", str(IPv4Address("127.0.0.1") + 1), "::1", "[0:0:0:0:0:0:0:1]",
     "::ffff:127.0.0.1", "[::FFFF:7f00:2]",

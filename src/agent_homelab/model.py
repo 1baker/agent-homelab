@@ -242,9 +242,12 @@ def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
         for path, upstream in upstreams:
             if serve_plan is not None:
                 try:
-                    serve_endpoint_ip(upstream["host"])
+                    address = serve_endpoint_ip(upstream["host"])
                 except ValueError:
                     problems.append(f"{path}.host: Serve requires a literal IP address")
+                else:
+                    if address.is_unspecified:
+                        problems.append(f"{path}.host: Serve refuses unspecified IP addresses")
             bridge = upstream.get("bridge")
             loopback = upstream["host"] in ("127.0.0.1", "localhost", "::1")
             if tunnel and loopback and not bridge:
