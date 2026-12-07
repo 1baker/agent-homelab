@@ -135,10 +135,24 @@ def edge_mode(node: dict[str, Any]) -> str:
     return node.get("edge", {}).get("mode", "direct")
 
 
+def serve_endpoint_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Parse an inventory IP literal and normalize IPv4-mapped IPv6."""
+    bracketed = host.startswith("[") and host.endswith("]")
+    address = ipaddress.ip_address(host[1:-1] if bracketed else host)
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.scope_id is not None:
+            raise ValueError("scoped IPv6 is unsupported")
+        return address.ipv4_mapped or address
+    if bracketed:
+        raise ValueError("brackets require an IPv6 literal")
+    return address
+
+
 def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
     """Rules for Cloudflare-Tunnel edges, where Traefik must trust a forwarding hop."""
     problems: list[str] = []
     nodes = data["nodes"]
+    serve_plan = data.get("tailscale_serve_plan")
     for node_name, node in nodes.items():
         if edge_mode(node) != "tunnel":
             continue
@@ -161,6 +175,8 @@ def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
         ports = [value["port"] for value in entrypoints.values()]
         if len(ports) != len(set(ports)):
             problems.append(f"{path}.entrypoints: ports must be unique")
+        if entrypoints and not any(value.get("health_probe", True) for value in entrypoints.values()):
+            problems.append(f"{path}.entrypoints: at least one entrypoint must retain the tunnel health probe")
         for key in ("authelia", "dashboard"):
             entrypoint = edge.get(key, {}).get("entrypoint")
             if entrypoint and entrypoint not in entrypoints:
@@ -224,6 +240,14 @@ def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
                         f"{path}.node: tunnel edges serve their own node; relay a remote service to it first"
                     )
         for path, upstream in upstreams:
+            if serve_plan is not None:
+                try:
+                    address = serve_endpoint_ip(upstream["host"])
+                except ValueError:
+                    problems.append(f"{path}.host: Serve requires a literal IP address")
+                else:
+                    if address.is_unspecified:
+                        problems.append(f"{path}.host: Serve refuses unspecified IP addresses")
             bridge = upstream.get("bridge")
             loopback = upstream["host"] in ("127.0.0.1", "localhost", "::1")
             if tunnel and loopback and not bridge:

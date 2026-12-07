@@ -155,3 +155,68 @@ Error output is sanitized, not a dump of provider responses or credential files.
 Sources: [OAuth clients](https://tailscale.com/docs/features/oauth-clients),
 [scope dependencies](https://tailscale.com/docs/reference/trust-credentials), and
 [official raw-policy client](https://github.com/tailscale/tailscale-client-go-v2/blob/main/policyfile.go).
+
+### Prepare a node-level Serve publication
+
+The optional inventory version 1 `tailscale_serve_plan` block selects one
+node, its literal tailnet `hostname` and complete `addresses`, three service
+identifiers, an inclusive `port_range`, and the known `occupied_ports`.
+Opting into Serve requires IP-literal upstreams for every service in the
+inventory, including unrelated private services. Hostnames such as
+`localhost` are refused.
+Each service must already have its own loopback Traefik entrypoint and the
+tailnet hostname on its rendered routers. Keep the backend on IPv4 loopback
+with its existing socket bridge. Its optional inventory version 1 `terminal_service`
+field must name the selected service for Serve planning, and the generated
+socket and proxy must show that endpoint directly. A rendered Traefik or
+bridge listener cannot be the terminal service, and conflicting terminal
+owners, an opaque external `requires_unit` or overlapping path routing hold. `health_probe: false` is optional on a tunnel
+entrypoint. Use it only when another entrypoint retains the operational health
+probe. The compiler holds an entrypoint with unrelated, missing, shared or
+opaque routes and does not allocate new Traefik listeners or firewall rules.
+
+Use an owner-only directory outside Git. `tailscale-policy inspect-serve`
+takes `--inventory` and `--output` and writes unapproved route evidence. The
+independent selection record has `scope` set to `option-a`, the approved
+account in `account`, and the reviewed evidence digest in `listener_sha256`.
+Review the full record, including all three routes, destinations and rendered
+bridge evidence, before sealing the approval.
+
+`tailscale-policy prepare-serve` takes `--inventory`, `--approval`,
+`--approval-sha256`, `--serve-snapshot`, `--snapshot`, and `--output-dir`.
+The private Serve snapshot contains the empty normalized `configuration`, the
+node `hostname`, full `addresses`, node LocalAPI `etag` and separately
+qualified non-repeating `generation` from the same verified observation.
+The content-derived Serve ETag by itself cannot supply that generation. The policy snapshot is produced by the existing
+`tailscale-policy read` command. The output folder must already exist, be
+empty and have mode 0700. It receives the candidate policy, desired Serve
+configuration, original Serve configuration for rollback, and the plan. The
+plan is written last and its printed digest binds the other three outputs.
+A nonempty Serve state, Funnel, changed route evidence, and possible
+conflicting grants or ACLs hold preparation.
+
+Chief qualifies the live transport to the exact node and verifies the loaded
+Traefik render before applying the independently reviewed policy through the
+existing policy route. The Source transaction takes the exact installed
+policy bytes, rendered digest and reviewed plan digest. It compares the live
+Serve state and writes an exclusive, fsynced attempt record through the
+verified directory descriptor before a conditional write. Directory identity
+drift holds the transaction. The transport
+must compare both versions atomically and return a write-bound operation ID,
+ETag and new generation. The receipt becomes confirmed only after exact
+readback. The caller receives the private receipt key only after the receipt
+file and reviewed directory sync. Retain that key with the returned receipt
+in private operational custody. A visible file alone cannot authorize a
+repeat or rollback. Rollback checks the returned and persisted receipt and
+refuses later drift, even if the bytes and content ETag match. An uncertain
+attempt remains held across retries and process restarts. These transactions are
+verified with a fake transport. The offline CLI does not connect to or operate
+the local daemon. Chief must qualify a transport with real continuity evidence
+before any live attempt.
+
+Node Serve is distinct from advertised Tailscale Services. The Services-only
+configuration import is unsuitable for node-level replacement. The upstream
+[Serve CLI reference](https://tailscale.com/docs/reference/tailscale-cli/serve)
+and [Serve node configuration code](https://github.com/tailscale/tailscale/blob/main/ipn/serve.go)
+describe the relevant boundaries. The live packet still needs approved- and
+unapproved-device verification and a LAN/Bastion listener comparison.

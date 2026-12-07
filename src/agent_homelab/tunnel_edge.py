@@ -139,14 +139,16 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
             }
         },
     }
-    routers: dict[str, Any] = {
-        "agent-homelab-health": {
+    routers: dict[str, Any] = {}
+    health_entrypoints = sorted(name for name, settings in edge["entrypoints"].items()
+                               if settings.get("health_probe", True))
+    if health_entrypoints:
+        routers["agent-homelab-health"] = {
             "rule": "Path(`/.well-known/agent-homelab/health`)",
-            "entryPoints": sorted(edge["entrypoints"]),
+            "entryPoints": health_entrypoints,
             "service": "ping@internal",
             "priority": 1000,
         }
-    }
     services: dict[str, Any] = {}
 
     def protected_chain(hostname: str, headers_name: str) -> list[str]:

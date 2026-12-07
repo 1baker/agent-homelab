@@ -539,6 +539,16 @@ def add_parser(subparsers: Any) -> argparse.ArgumentParser:
     read = sub.add_parser("read", help="save canonical raw policy and ETag privately")
     read.add_argument("--inventory", default="homelab.yaml")
     read.add_argument("--snapshot-dir", required=True)
+    inspect = sub.add_parser("inspect-serve", help="describe three prospective node Serve routes offline")
+    inspect.add_argument("--inventory", required=True)
+    inspect.add_argument("--output", required=True)
+    serve = sub.add_parser("prepare-serve", help="save a private node Serve plan and separate policy candidate")
+    serve.add_argument("--inventory", required=True)
+    serve.add_argument("--approval", required=True)
+    serve.add_argument("--approval-sha256", required=True)
+    serve.add_argument("--serve-snapshot", required=True)
+    serve.add_argument("--snapshot", required=True)
+    serve.add_argument("--output-dir", required=True)
     plan = sub.add_parser("plan", help="save a private diff and vendor validation result")
     plan.add_argument("--inventory", default="homelab.yaml")
     plan.add_argument("--snapshot", required=True)
@@ -564,6 +574,40 @@ def run(args: argparse.Namespace) -> int:
     try:
         if args.tailscale_command == "enroll":
             result = enroll(args.credential_file)
+        elif args.tailscale_command in {"inspect-serve", "prepare-serve"}:
+            from .serve_grant import CandidateError, parse_private_json
+            from .serve_plan import ServeState, inspect_serve, prepare_serve
+
+            inventory = load_inventory(args.inventory)
+            if args.tailscale_command == "inspect-serve":
+                body = _json(inspect_serve(inventory))
+                _private_write(args.output, body)
+                result = {"status": "SERVE_DESCRIBED", "sha256": _sha(body)}
+            else:
+                approval = _private_read(args.approval)
+                if _sha(approval) != args.approval_sha256:
+                    raise PolicyError("SERVE_APPROVAL_HASH_MISMATCH")
+                output = _directory(args.output_dir)
+                if any(output.iterdir()):
+                    raise PolicyError("SERVE_PLAN_DIRECTORY_NOT_EMPTY")
+                try:
+                    saved = parse_private_json(_private_read(args.serve_snapshot))
+                    policy, manifest = _snapshot(args.snapshot)
+                    plan, candidate = prepare_serve(
+                        inventory, parse_private_json(approval), ServeState(
+                            saved["configuration"], saved["etag"], saved["hostname"], tuple(saved["addresses"]),
+                            saved["generation"],
+                        ), policy, manifest["etag"], state_dir=output,
+                    )
+                except (CandidateError, KeyError, TypeError) as exc:
+                    raise PolicyError("SERVE_INPUT_UNQUALIFIED") from exc
+                plan["approval_sha256"] = args.approval_sha256
+                _private_write(output / "serve.json", _json(plan["evidence"]["serve"]))
+                _private_write(output / "rollback.json", _json(plan["baseline_serve"]))
+                _private_write(output / "candidate.hujson", candidate)
+                body = _json(plan)
+                _private_write(output / "plan.json", body)
+                result = {"status": "SERVE_PLAN_SAVED", "sha256": _sha(body)}
         else:
             settings = Settings.from_inventory(args.inventory)
             if args.tailscale_command == "read":
