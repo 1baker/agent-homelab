@@ -161,6 +161,9 @@ Sources: [OAuth clients](https://tailscale.com/docs/features/oauth-clients),
 The optional inventory version 1 `tailscale_serve_plan` block selects one
 node, its literal tailnet `hostname` and complete `addresses`, three service
 identifiers, an inclusive `port_range`, and the known `occupied_ports`.
+Opting into Serve requires IP-literal upstreams for every service in the
+inventory, including unrelated private services. Hostnames such as
+`localhost` are refused.
 Each service must already have its own loopback Traefik entrypoint and the
 tailnet hostname on its rendered routers. Keep the backend on IPv4 loopback
 with its existing socket bridge. Its optional inventory version 1 `terminal_service`
