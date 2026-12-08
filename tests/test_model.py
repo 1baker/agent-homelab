@@ -87,3 +87,19 @@ def test_tailscale_configuration_rejects_ambiguous_or_inline_credentials(integra
     data["tailscale"] = integration
     with pytest.raises(InventoryError):
         validate_inventory(data)
+
+
+@pytest.mark.parametrize(
+    ("node", "principal", "message"),
+    [
+        ("missing", "fixture.operator", "unknown node"),
+        ("app-host", "fixture.operator\nRuntimeDirectory=other", "principal"),
+        ("app-host", "%i", "principal"),
+        ("app-host", "", "principal"),
+    ],
+)
+def test_browser_socket_upstream_rejects_invalid_inventory(node: str, principal: str, message: str) -> None:
+    data = payload()
+    data["browser_socket_upstream"] = {"node": node, "principal": principal}
+    with pytest.raises(InventoryError, match=message):
+        validate_inventory(data)

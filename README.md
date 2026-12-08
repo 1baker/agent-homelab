@@ -104,6 +104,21 @@ The schema is versioned. Use `agent-homelab migrate --inventory old.yaml --outpu
 
 Optional [Tailscale policy access](docs/guides/tailscale-policy.md) adds private OAuth enrollment, raw policy snapshots and candidate validation. Start with a scoped reader; conditional writes require a separate configured writer and an explicitly reviewed candidate. It uses the existing mesh and leaves ingress configuration separate.
 
+An optional `browser_socket_upstream` entry declares the local Browser dashboard
+socket on a single inventory node. Set `node` to that node's inventory key and
+`principal` to the exact Authelia username. The principal accepts ASCII letters,
+digits, underscores, periods, hyphens, and at signs.
+
+The renderer stages drop-ins under the node's `systemd/user/` output. The
+dashboard unit owns the proxy-named runtime directory because it binds the
+socket there. The viewer proxy receives the socket path and principal and
+connects to the dashboard listener. The existing base units supply their own
+executables and other settings.
+
+This is an additive schema version 1 change. Existing inventories require no
+migration. Remove the optional entry to omit the two drop-ins from the next
+render.
+
 ## Agent skills
 
 | Skill | Phase | Purpose |
