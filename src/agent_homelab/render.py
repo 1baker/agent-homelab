@@ -30,6 +30,10 @@ def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, 
     rendered_nodes: dict[str, dict[str, Any]] = {}
     for node_name, node in inventory.nodes.items():
         node_dir = target / "nodes" / node_name
+        browser_upstream = inventory.data.get("browser_socket_upstream")
+        if browser_upstream and browser_upstream["node"] == node_name:
+            _render_browser_socket_upstream(node_dir, browser_upstream["principal"])
+
         if edge_mode(node) == "tunnel":
             _render_tunnel_node(inventory.data, node_name, node_dir)
             rendered_nodes[node_name] = {
@@ -63,6 +67,26 @@ def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, 
     }
     _write_text(target / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest
+
+
+def _render_browser_socket_upstream(node_dir: Path, principal: str) -> None:
+    units = node_dir / "systemd" / "user"
+    directory = "agent-browser-viewer-proxy"
+    drop_in = "50-chromiumq-ingress.conf"
+    _write_text(
+        units / "agent-browser-dashboard.service.d" / drop_in,
+        "[Service]\n"
+        "# The dashboard owns this directory because it binds the socket at the existing proxy-named path.\n"
+        f"RuntimeDirectory={directory}\n"
+        "RuntimeDirectoryMode=0700\n"
+        "RuntimeDirectoryPreserve=restart\n",
+    )
+    _write_text(
+        units / "agent-browser-viewer-proxy.service.d" / drop_in,
+        "[Service]\n"
+        f"Environment=PRIVATE_APPS_BAKER_SOCKET=%t/{directory}/chromiumq-ingress.sock\n"
+        f"Environment=PRIVATE_APPS_BAKER_PRINCIPAL={principal}\n",
+    )
 
 
 def _check_safety(node_name: str, static: dict[str, Any], dynamic: dict[str, Any]) -> None:

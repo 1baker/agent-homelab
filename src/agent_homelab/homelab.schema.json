@@ -8,6 +8,20 @@
   "patternProperties": {"^x-": {"description": "Extension blocks for YAML anchors; ignored by rendering."}},
   "properties": {
     "schema_version": {"const": 1},
+    "browser_socket_upstream": {
+      "description": "Private user-service edge from the viewer proxy to the Browser dashboard.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node", "principal"],
+      "properties": {
+        "node": {"type": "string"},
+        "principal": {
+          "type": "string",
+          "minLength": 1,
+          "not": {"pattern": "[^A-Za-z0-9_.@-]"}
+        }
+      }
+    },
     "tailscale": {
       "type": "object",
       "additionalProperties": false,

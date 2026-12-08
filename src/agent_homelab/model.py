@@ -126,6 +126,10 @@ def _semantic_errors(data: dict[str, Any]) -> list[str]:
                 if middleware not in defined_middlewares:
                     problems.append(f"{route_path}.middlewares: undefined service forward-auth {middleware!r}")
 
+    browser_upstream = data.get("browser_socket_upstream")
+    if browser_upstream and browser_upstream["node"] not in nodes:
+        problems.append(f"browser_socket_upstream.node: unknown node {browser_upstream['node']!r}")
+
     problems.extend(_tunnel_edge_errors(data))
     problems.extend(_inline_secret_errors(data))
     return problems
