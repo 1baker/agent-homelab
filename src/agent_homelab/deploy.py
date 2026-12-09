@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
 import shutil
 import subprocess
@@ -11,11 +10,12 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 
+from .deploy_tree import private_overlay_name, promote_tree, tree_digest
 from .model import Inventory, InventoryError
-from .render import tree_digest
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,7 @@ def build_plan(inventory: Inventory, rendered_dir: str | Path, node_name: str) -
     source = Path(rendered_dir).resolve() / "nodes" / node_name
     if not source.is_dir():
         raise InventoryError(f"Rendered node directory is missing: {source}")
+    _reject_shared_overlays(source)
     mode = deploy.get("mode", "local")
     destination = deploy["root"]
     current_digest = _current_digest(node, destination, mode)
@@ -64,6 +65,7 @@ def build_plan(inventory: Inventory, rendered_dir: str | Path, node_name: str) -
 def apply_plan(inventory: Inventory, plan: DeploymentPlan, *, dry_run: bool = False) -> dict[str, Any]:
     if dry_run or not plan.changed:
         return {"status": "planned" if dry_run else "unchanged", "plan": plan.to_dict(), "reloaded": False}
+    _reject_shared_overlays(Path(plan.source))
     if plan.mode == "local":
         return _apply_local(plan)
     if plan.mode == "ssh":
@@ -76,26 +78,12 @@ def _apply_local(plan: DeploymentPlan) -> dict[str, Any]:
     destination = Path(plan.destination).expanduser().resolve()
     parent = destination.parent
     parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    stage = parent / f".{destination.name}.stage-{os.getpid()}"
+    stamp = _deployment_stamp()
+    stage = parent / f".{destination.name}.stage-{stamp}"
     backup = parent / f".{destination.name}.backup-{stamp}"
-    if stage.exists():
-        shutil.rmtree(stage)
-    shutil.copytree(source, stage)
+    shutil.copytree(source, stage, ignore=_ignore_private_overlays)
     _validate_tree(stage, plan.validate_command)
-    had_destination = destination.exists()
-    try:
-        if had_destination:
-            destination.rename(backup)
-        stage.rename(destination)
-        if plan.reload_command:
-            subprocess.run(plan.reload_command, cwd=destination, check=True)
-    except Exception:
-        if destination.exists():
-            shutil.rmtree(destination)
-        if backup.exists():
-            backup.rename(destination)
-        raise
+    had_destination = promote_tree(stage, destination, backup, plan.reload_command)
     return {
         "status": "applied",
         "plan": plan.to_dict(),
@@ -108,14 +96,14 @@ def _apply_ssh(inventory: Inventory, plan: DeploymentPlan) -> dict[str, Any]:
     node = inventory.nodes[plan.node]
     alias = node["connect"]["ssh_alias"]
     destination = plan.destination
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    stamp = _deployment_stamp()
     remote_stage = f"{destination}.stage-{stamp}"
     remote_backup = f"{destination}.backup-{stamp}"
 
     with tempfile.TemporaryDirectory() as temp_dir:
         archive = Path(temp_dir) / "node.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
-            tar.add(plan.source, arcname=".")
+            tar.add(plan.source, arcname=".", filter=_filter_shared_archive)
         subprocess.run(["ssh", alias, "mkdir", "-p", remote_stage], check=True)
         subprocess.run(["scp", str(archive), f"{alias}:{remote_stage}/node.tar.gz"], check=True)
         subprocess.run(
@@ -123,32 +111,13 @@ def _apply_ssh(inventory: Inventory, plan: DeploymentPlan) -> dict[str, Any]:
         )
 
     _validate_remote(alias, remote_stage, plan.validate_command)
-    promote = (
-        "set -eu; had_destination=0; "
-        f"if [ -e {shlex.quote(destination)} ]; then "
-        f"mv {shlex.quote(destination)} {shlex.quote(remote_backup)}; had_destination=1; fi; "
-        f"if ! mv {shlex.quote(remote_stage)} {shlex.quote(destination)}; then "
-        f"if [ \"$had_destination\" -eq 1 ] && [ -e {shlex.quote(remote_backup)} ]; then "
-        f"mv {shlex.quote(remote_backup)} {shlex.quote(destination)}; fi; exit 1; fi"
+    result = _remote_tree(
+        alias, "promote", remote_stage, destination, remote_backup, *plan.reload_command, check=True
     )
-    subprocess.run(["ssh", alias, promote], check=True)
-    try:
-        if plan.reload_command:
-            command = "cd " + shlex.quote(destination) + " && " + shlex.join(plan.reload_command)
-            subprocess.run(["ssh", alias, command], check=True)
-    except Exception:
-        rollback = (
-            "set -eu; "
-            f"rm -rf {shlex.quote(destination)}; "
-            f"if [ -e {shlex.quote(remote_backup)} ]; then "
-            f"mv {shlex.quote(remote_backup)} {shlex.quote(destination)}; fi"
-        )
-        subprocess.run(["ssh", alias, rollback], check=False)
-        raise
     return {
         "status": "applied",
         "plan": plan.to_dict(),
-        "backup": remote_backup,
+        "backup": remote_backup if result.stdout.strip().endswith("1") else None,
         "reloaded": bool(plan.reload_command),
     }
 
@@ -177,17 +146,31 @@ def _current_digest(node: dict[str, Any], destination: str, mode: str) -> str | 
     alias = node.get("connect", {}).get("ssh_alias")
     if not alias:
         return None
-    script = (
-        "import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=hashlib.sha256(); "
-        "files=sorted(x for x in p.rglob('*') if x.is_file()); "
-        "[(h.update(x.relative_to(p).as_posix().encode()),h.update(b'\\0'),"
-        "h.update(x.read_bytes()),h.update(b'\\0')) for x in files]; "
-        "print(h.hexdigest())"
-    )
-    result = subprocess.run(
-        ["ssh", alias, "python3", "-c", script, destination], capture_output=True, text=True, check=False
-    )
+    result = _remote_tree(alias, "digest", destination, check=False)
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def _remote_tree(alias: str, action: str, *args: str, check: bool) -> subprocess.CompletedProcess[str]:
+    script = Path(__file__).with_name("deploy_tree.py").read_text()
+    command = shlex.join(["python3", "-c", script, action, *args])
+    return subprocess.run(["ssh", alias, command], capture_output=True, text=True, check=check)
+
+
+def _deployment_stamp() -> str:
+    return f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid4().hex}"
+
+
+def _reject_shared_overlays(root: Path) -> None:
+    if any(private_overlay_name(path.name) for path in root.rglob("*")):
+        raise InventoryError("Shared deployment tree contains a reserved private overlay")
+
+
+def _ignore_private_overlays(_directory: str, names: list[str]) -> set[str]:
+    return {name for name in names if private_overlay_name(name)}
+
+
+def _filter_shared_archive(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    return None if private_overlay_name(Path(member.name).name) else member
 
 
 def format_plan(plan: DeploymentPlan) -> str:

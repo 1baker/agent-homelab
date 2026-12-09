@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .private_headers import private_header_middleware
+
 AUTHELIA_FORWARD_AUTH = "http://authelia:9091/api/authz/forward-auth"
 AUTH_RESPONSE_HEADERS = ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"]
 IDENTITY_HEADERS = [
@@ -151,12 +153,13 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
         }
     services: dict[str, Any] = {}
 
-    def protected_chain(hostname: str, headers_name: str) -> list[str]:
-        pin = host_pin_name(hostname)
+    def protected_chain(hostname: str, headers_name: str, authority: str | None = None) -> list[str]:
+        pin = host_pin_name(hostname) if authority is None else f"authz-authority-{authority.replace(':', '-')}"
         middlewares[pin] = {
             "headers": {
                 "customRequestHeaders": {
-                    "X-Forwarded-Host": hostname,
+                    **({"Host": authority} if authority else {}),
+                    "X-Forwarded-Host": authority or hostname,
                     "X-Forwarded-Proto": "https",
                     **{name: "" for name in CLEARED_FORWARDED},
                 }
@@ -195,6 +198,8 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
         entrypoint = public["entrypoint"]
         policy = public.get("auth", {}).get("policy")
         protected = public.get("auth", {}).get("provider") == "authelia" and policy != "bypass"
+        authority = public.get("auth_host_pin")
+        private_chain = [private_header_middleware(name)] if public.get("private_headers") else []
 
         def headers_middleware(key: str, options: dict[str, Any] | None) -> str:
             if not options:
@@ -208,7 +213,7 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
         for host in [hostname, *public.get("aliases", [])]:
             tag = suffix(host, hostname)
             chain = (
-                protected_chain(host, headers_name)
+                protected_chain(host, headers_name, authority)
                 if protected
                 else ["edge-rate-limit", "edge-strip-identity", headers_name]
             )
@@ -216,14 +221,14 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
                 "rule": f"Host(`{host}`)",
                 "entryPoints": [entrypoint],
                 "service": f"{name}-edge",
-                "middlewares": chain,
+                "middlewares": chain + private_chain,
             }
             for index, route in enumerate(service.get("path_routes", [])):
                 key = f"{name}-{route['name']}"
                 services[f"{key}-edge"] = _load_balancer(_upstream_url(route["upstream"], edge))
                 route_headers = headers_middleware(f"{key}-headers", route.get("headers"))
                 base = (
-                    protected_chain(host, route_headers)
+                    protected_chain(host, route_headers, authority)
                     if protected
                     else ["edge-rate-limit", "edge-strip-identity", route_headers]
                 )
@@ -232,7 +237,7 @@ def dynamic_config(data: dict[str, Any], node_name: str) -> dict[str, Any]:
                     "entryPoints": [entrypoint],
                     "service": f"{key}-edge",
                     "priority": 100 + index,
-                    "middlewares": base + list(route.get("middlewares", [])),
+                    "middlewares": base + list(route.get("middlewares", [])) + private_chain,
                 }
         for auth_name, definition in sorted(service.get("forward_auth", {}).items()):
             middlewares[auth_name] = {
@@ -277,7 +282,9 @@ def cloudflared_ingress(data: dict[str, Any], node_name: str) -> dict[str, Any]:
             hosts[edge[key]["hostname"]] = ports[edge[key]["entrypoint"]]
     for service in data["services"].values():
         public = service.get("public", {})
-        if public.get("enabled") and public.get("edge_node") == node_name:
+        if (
+            public.get("enabled") and public.get("edge_node") == node_name and public.get("exposure") != "tailnet"
+        ):
             hosts[public["hostname"]] = ports[public["entrypoint"]]
     rules = [{"hostname": host, "service": f"http://127.0.0.1:{port}"} for host, port in sorted(hosts.items())]
     return {"ingress": [*rules, {"service": "http_status:404"}]}
@@ -378,7 +385,7 @@ def route_probes(data: dict[str, Any], node_name: str) -> list[dict[str, Any]]:
         paths = ["/", *(route["path_prefix"].rstrip("/") + "/" for route in service.get("path_routes", []))]
         for index, host in enumerate(hosts):
             if auth.get("provider") == "authelia" and auth.get("policy") != "bypass":
-                protected(name, host, public["entrypoint"], index == 0, paths)
+                protected(name, host, public["entrypoint"], index == 0 and public.get("exposure") != "tailnet", paths)
             if public.get("oauth_mcp"):
                 base = base_url(host, public["entrypoint"], index == 0)
                 if base is None:
@@ -407,16 +414,21 @@ def authelia_access_rules(data: dict[str, Any], node_name: str) -> list[dict[str
     if edge.get("dashboard"):
         for host in [edge["dashboard"]["hostname"], *edge["dashboard"].get("aliases", [])]:
             rules[host] = "two_factor"
-    for service in data["services"].values():
+    services = sorted(
+        data["services"].values(), key=lambda service: service.get("public", {}).get("exposure") != "tailnet"
+    )
+    for service in services:
         public = service.get("public", {})
         auth = public.get("auth", {})
         if public.get("enabled") and public.get("edge_node") == node_name and auth.get("provider") == "authelia":
-            for host in [public["hostname"], *public.get("aliases", [])]:
+            for host in [public.get("hostname", ""), *public.get("aliases", [])]:
                 rules[host] = auth["policy"]
     return [{"domain": domain, "policy": policy} for domain, policy in sorted(rules.items())]
 
 
-def edge_safety_problems(static: dict[str, Any], dynamic: dict[str, Any]) -> list[str]:
+def edge_safety_problems(
+    static: dict[str, Any], dynamic: dict[str, Any], *, authelia_address: str = AUTHELIA_FORWARD_AUTH,
+) -> list[str]:
     """Every forward-auth router on an entrypoint that trusts forwarded headers must pin the host first."""
     trusting = {
         name
@@ -427,10 +439,22 @@ def edge_safety_problems(static: dict[str, Any], dynamic: dict[str, Any]) -> lis
     http = dynamic.get("http", {})
     middlewares = http.get("middlewares", {})
     problems: list[str] = []
+    has_private_headers = any(
+        name.startswith("private-headers-")
+        for router in http.get("routers", {}).values()
+        for name in router.get("middlewares", [])
+    )
+    authelia = middlewares.get("authelia-forward-auth", {}).get("forwardAuth", {})
     for router_name, router in http.get("routers", {}).items():
+        chain = router.get("middlewares", [])
+        if has_private_headers and router.get("service") == "api@internal" and (
+            "authelia-forward-auth" not in chain
+            or authelia.get("address") != authelia_address
+            or not authelia.get("trustForwardHeader")
+        ):
+            problems.append(f"{router_name}: private_header_api_exposed")
         if not trusting.intersection(router.get("entryPoints", [])):
             continue
-        chain = router.get("middlewares", [])
         hosts = re.findall(r"Host\(`([^`]+)`\)", router.get("rule", ""))
         for index, middleware in enumerate(chain):
             if "forwardAuth" not in middlewares.get(middleware, {}):
@@ -441,8 +465,14 @@ def edge_safety_problems(static: dict[str, Any], dynamic: dict[str, Any]) -> lis
             pinned = False
             for earlier in chain[:index]:
                 headers = middlewares.get(earlier, {}).get("headers", {}).get("customRequestHeaders", {})
+                forwarded_host = headers.get("X-Forwarded-Host", "")
+                host, separator, port = forwarded_host.partition(":")
+                qualified = (
+                    host == hosts[0] and separator and re.fullmatch(r"[0-9]{1,5}", port)
+                    and 1 <= int(port) <= 65535 and headers.get("Host") == forwarded_host
+                )
                 if (
-                    headers.get("X-Forwarded-Host") == hosts[0]
+                    (forwarded_host == hosts[0] or qualified)
                     and headers.get("X-Forwarded-Proto") == "https"
                     and all(headers.get(name) == "" for name in CLEARED_FORWARDED)
                 ):

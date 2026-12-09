@@ -50,3 +50,39 @@ If routing fails, classify the failing layer before editing: raw upstream, origi
 
 - Use `homelab-maintenance` for recurring drift and health checks.
 - Use `homelab-troubleshooter` for layered diagnosis.
+
+## Dedicated tailnet routes
+
+On a tunnel edge, set the service's `public.exposure` to `tailnet` and select
+a dedicated `public.entrypoint` whose `tailnet_https_port` is unique. Render
+publishes that Traefik listener on loopback and generates a Tailscale Serve
+target. Cloudflared omits that service. Leave `exposure` unset to retain the
+existing schema-version-1 public behavior.
+
+Use `public.auth_host_pin` for the exact authority the backend expects, for
+example `view.example.invalid:9443`. The router matches the bare hostname.
+The pin sets upstream `Host` and `X-Forwarded-Host`. Authelia policy remains
+hostname-based. The backend receives `Origin` unchanged and owns its checks.
+
+For an Authelia-protected route that sends credentials to the upstream, map
+each `public.private_headers` name
+to an object with a `secret_file` absolute path in private inventory. The
+shared render contains the middleware name and never reads the referenced
+file. In the private deployment step, run
+`agent_homelab.private_headers.write_private_header_overlay` as the Traefik
+UID. Pass a mapping of header names to the corresponding file paths and the
+installed watched path `traefik/dynamic/zz-private-<service>.yml`. The writer
+requires owner-only regular input files and atomically publishes a mode-0600
+overlay. Supply all values before enabling the route. A missing input fails
+the private step, and an absent overlay leaves the dependent router without
+its required middleware.
+
+Keep the overlay outside shared renders, archives, and Git. Deployment
+preserves installed overlays across updates and rollback, excludes them from
+drift digests and backups, and rejects the reserved filenames in shared
+renders. Serialize overlay writes with deployment. Keep Traefik debug
+logging and request-header logging disabled. Traefik's authenticated API can
+expose loaded header values to signed-in administrators. Validation rejects
+a dashboard/API router without Authelia forward-auth on a node using these
+headers. At rollout, verify the active dashboard's authentication and
+Traefik's access to the mode-0600 file before enabling the route.

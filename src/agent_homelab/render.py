@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -9,6 +8,7 @@ from typing import Any
 import yaml
 
 from . import tunnel_edge
+from .deploy_tree import private_overlay_name, tree_digest
 from .model import Inventory, edge_mode, topology_for
 
 TRAEFIK_IMAGE = "traefik:v3.7.8"
@@ -24,6 +24,8 @@ AUTHELIA_IMAGE = "authelia/authelia:4.39.20"
 def render_inventory(inventory: Inventory, output_dir: str | Path) -> dict[str, Any]:
     target = Path(output_dir).expanduser().resolve()
     if target.exists():
+        if any(private_overlay_name(item.name) for item in target.rglob("*")):
+            raise RenderError("Shared render target contains a reserved private overlay")
         shutil.rmtree(target)
     target.mkdir(parents=True)
 
@@ -89,8 +91,11 @@ def _render_browser_socket_upstream(node_dir: Path, principal: str) -> None:
     )
 
 
-def _check_safety(node_name: str, static: dict[str, Any], dynamic: dict[str, Any]) -> None:
-    problems = tunnel_edge.edge_safety_problems(static, dynamic)
+def _check_safety(
+    node_name: str, static: dict[str, Any], dynamic: dict[str, Any],
+    *, authelia_address: str = tunnel_edge.AUTHELIA_FORWARD_AUTH,
+) -> None:
+    problems = tunnel_edge.edge_safety_problems(static, dynamic, authelia_address=authelia_address)
     if problems:
         raise RenderError(f"Unsafe edge configuration for node {node_name}:\n- " + "\n- ".join(problems))
 
@@ -99,7 +104,8 @@ def _render_tunnel_node(data: dict[str, Any], node_name: str, node_dir: Path) ->
     node = data["nodes"][node_name]
     static = tunnel_edge.static_config(node)
     dynamic = tunnel_edge.dynamic_config(data, node_name)
-    _check_safety(node_name, static, dynamic)
+    address = node["edge"].get("authelia", {}).get("address", tunnel_edge.AUTHELIA_FORWARD_AUTH)
+    _check_safety(node_name, static, dynamic, authelia_address=address)
     _write_yaml(node_dir / "traefik" / "traefik.yaml", static)
     _write_yaml(node_dir / "traefik" / "dynamic" / "services.yaml", dynamic)
     _write_yaml(node_dir / "compose.yaml", tunnel_edge.compose_document(node, TRAEFIK_IMAGE))
@@ -364,17 +370,6 @@ def _authelia_config(data: dict[str, Any], rules: list[dict[str, str]]) -> dict[
 
 def _edge_env_example() -> str:
     return "TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL=operator@example.invalid\n"
-
-
-def tree_digest(path: str | Path) -> str:
-    root = Path(path)
-    digest = hashlib.sha256()
-    for file_path in sorted(item for item in root.rglob("*") if item.is_file()):
-        digest.update(file_path.relative_to(root).as_posix().encode())
-        digest.update(b"\0")
-        digest.update(file_path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
 
 
 def _write_yaml(path: Path, value: Any) -> None:
