@@ -12,6 +12,9 @@ from typing import Any
 import yaml
 from jsonschema import Draft202012Validator, FormatChecker
 
+from .private_headers import allowed_private_header
+from .tunnel_edge import authelia_access_rules
+
 EPHEMERAL_PORT_MIN = 32768
 EPHEMERAL_PORT_MAX = 60999
 IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -67,8 +70,15 @@ def load_inventory(path: str | Path) -> Inventory:
 
 def validate_inventory(data: dict[str, Any]) -> None:
     validator = Draft202012Validator(schema(), format_checker=FormatChecker())
-    schema_errors = sorted(validator.iter_errors(data), key=lambda error: list(error.absolute_path))
-    problems = [f"{_path(error.absolute_path)}: {error.message}" for error in schema_errors]
+    schema_errors = sorted(validator.iter_errors(data), key=lambda error: _path(error.absolute_path))
+    problems = [
+        f"{_path(error.absolute_path)}: private_headers requires header names and secret-file references"
+        if "private_headers" in error.absolute_path or (
+            isinstance(error.instance, dict) and "private_headers" in error.instance
+        )
+        else f"{_path(error.absolute_path)}: {error.message}"
+        for error in schema_errors
+    ]
     problems.extend(_semantic_errors(data) if not schema_errors else [])
     if problems:
         raise InventoryError("Inventory validation failed:\n- " + "\n- ".join(problems))
@@ -116,6 +126,8 @@ def _semantic_errors(data: dict[str, Any]) -> list[str]:
 
         route_names: set[str] = set()
         defined_middlewares = set(service.get("forward_auth", {}))
+        if any(name.startswith(("private-headers-", "authz-authority-")) for name in defined_middlewares):
+            problems.append(f"services.{service_name}.forward_auth: middleware name is reserved")
         for index, route in enumerate(service.get("path_routes", [])):
             route_path = f"services.{service_name}.path_routes.{index}"
             if route["name"] in route_names:
@@ -187,8 +199,12 @@ def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
                 problems.append(f"{path}.{key}.entrypoint: unknown entrypoint {entrypoint!r}")
 
     routed: dict[tuple[str, str, str], str] = {}
+    entrypoint_owners: dict[tuple[str, str], set[str]] = {}
+    tailnet_entrypoints: dict[tuple[str, str], str] = {}
+    tailnet_policies: list[tuple[str, str, str, str]] = []
 
     def claim_host(node_name: str, entrypoint: str, hostname: str, owner: str) -> None:
+        entrypoint_owners.setdefault((node_name, entrypoint), set()).add(owner)
         key = (node_name, entrypoint, hostname.lower())
         if key in routed and routed[key] != owner:
             problems.append(f"{owner}: host {hostname!r} on entrypoint {entrypoint!r} is already used by {routed[key]}")
@@ -230,6 +246,60 @@ def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
                 problems.append(f"services.{service_name}.public.oauth_mcp: supported only on a tunnel edge")
         if public.get("aliases") and not tunnel:
             problems.append(f"services.{service_name}.public.aliases: supported only on a tunnel edge")
+        tailnet = public.get("exposure") == "tailnet"
+        service_path = f"services.{service_name}.public"
+        if tailnet and not tunnel:
+            problems.append(f"{service_path}.exposure: tailnet requires an enabled tunnel-edge router")
+        if ("auth_host_pin" in public or "private_headers" in public) and not tailnet:
+            problems.append(f"{service_path}: auth_host_pin and private_headers require tailnet exposure")
+        if tunnel and tailnet:
+            entrypoint_name = public.get("entrypoint", "")
+            entrypoints = edge_node["edge"].get("entrypoints", {})
+            serve_port = entrypoints.get(entrypoint_name, {}).get("tailnet_https_port")
+            tailnet_entrypoints[(public["edge_node"], entrypoint_name)] = f"services.{service_name}"
+            if not serve_port or sum(ep.get("tailnet_https_port") == serve_port for ep in entrypoints.values()) != 1:
+                problems.append(f"{service_path}.entrypoint: tailnet requires a unique Serve HTTPS port")
+            hostname = public.get("hostname", "")
+            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", hostname):
+                problems.append(f"{service_path}.hostname: tailnet requires a bare DNS hostname")
+            auth = public.get("auth", {})
+            if auth.get("provider") == "authelia":
+                tailnet_policies.append((public["edge_node"], hostname, auth["policy"], service_path))
+            pin = public.get("auth_host_pin")
+            if pin is not None and pin not in (hostname, f"{hostname}:{serve_port}"):
+                problems.append(f"{service_path}.auth_host_pin: must match the hostname and optional Serve port")
+            if (pin is not None or "private_headers" in public) and (
+                auth.get("provider") != "authelia" or auth["policy"] == "bypass"
+            ):
+                problems.append(f"{service_path}: auth_host_pin and private_headers require Authelia forward-auth")
+            if public.get("aliases") or public.get("oauth_mcp"):
+                problems.append(f"{service_path}: a dedicated tailnet route cannot have aliases or OAuth MCP")
+            header_options = [
+                edge_node["edge"].get("secure_headers", {}),
+                public.get("headers", {}),
+                *(route.get("headers", {}) for route in service.get("path_routes", [])),
+            ]
+            protected_headers = {"origin", "host", "x-forwarded-host"}
+            if any(
+                header.lower() in protected_headers
+                for options in header_options
+                for header in (options.get("customRequestHeaders") or {})
+            ):
+                problems.append(f"{service_path}: header overrides may not replace Origin or the Host pin")
+            if any(key.startswith("accessControlAllow") for options in header_options for key in options):
+                problems.append(f"{service_path}: Origin handling belongs to the tailnet backend")
+            for definition in service.get("forward_auth", {}).values():
+                if any(header.lower() in protected_headers for header in definition.get("auth_response_headers", [])):
+                    problems.append(f"{service_path}: forward-auth may not replace Origin or the Host pin")
+            private_headers = public.get("private_headers", {})
+            header_names = {name.lower() for name in private_headers}
+            if (
+                any(not allowed_private_header(name) for name in private_headers)
+                or len(header_names) != len(private_headers)
+            ):
+                problems.append(
+                    f"{service_path}.private_headers: header names must be unique and may not override routing"
+                )
         if tunnel:
             for host in [public.get("hostname", ""), *public.get("aliases", [])]:
                 claim_host(public["edge_node"], public.get("entrypoint", ""), host, f"services.{service_name}")
@@ -278,6 +348,26 @@ def _tunnel_edge_errors(data: dict[str, Any]) -> list[str]:
                         f"{path}.bridge.unit_name: every upstream on bridge {bridge['port']} needs the same unit name"
                     )
                 bridge_ports.setdefault(key, owner)
+    private_nodes = {
+        service["public"]["edge_node"]
+        for service in data["services"].values()
+        if service.get("public", {}).get("private_headers") and service["public"].get("edge_node")
+    }
+    for name, service in data["services"].items():
+        public = service.get("public", {})
+        if not public.get("enabled") or public.get("edge_node") not in private_nodes:
+            continue
+        definitions = service.get("forward_auth", {})
+        edge = nodes.get(public["edge_node"], {}).get("edge", {})
+        if "authelia-forward-auth" in definitions and edge.get("dashboard"):
+            problems.append(f"services.{name}.forward_auth: private_header_api_exposed")
+    for node_name, hostname, policy, path in tailnet_policies:
+        rules = authelia_access_rules(data, node_name)
+        if {"domain": hostname, "policy": policy} not in rules:
+            problems.append(f"{path}.auth: tailnet policy conflicts with an existing policy on this hostname")
+    for key, owner in tailnet_entrypoints.items():
+        if entrypoint_owners.get(key, set()) - {owner}:
+            problems.append(f"{owner}.public.entrypoint: tailnet entrypoint must be dedicated")
     return problems
 
 

@@ -301,3 +301,110 @@ def test_probes_cover_path_routes_and_reachable_aliases() -> None:
     assert not [name for name in probes if "tailnet" in name and name.startswith("traefik")]
     for probe in probes.values():
         assert probe["entrypoint"] in data["nodes"]["edge"]["edge"]["entrypoints"]
+
+
+def _tailnet_service(data: dict) -> dict:
+    edge = data["nodes"]["edge"]["edge"]
+    edge["entrypoints"]["remote-view"] = {"port": 9083, "tailnet_https_port": 9443}
+    service = copy.deepcopy(data["services"]["browser"])
+    service.pop("path_routes")
+    service["public"].update(
+        hostname="edge.tailnet.example", aliases=[], entrypoint="remote-view", exposure="tailnet"
+    )
+    data["services"]["remote-view"] = service
+    return service["public"]
+
+
+def test_tailnet_service_has_dedicated_serve_and_no_tunnel_route(tmp_path: Path, rendered: Path) -> None:
+    data = _mutated(_tailnet_service)
+    validate_inventory(data)
+    inventory_path = tmp_path / "tailnet.yaml"
+    inventory_path.write_text(yaml.safe_dump(data))
+    render_inventory(load_inventory(inventory_path), tmp_path / "tailnet")
+    node = tmp_path / "tailnet/nodes/edge"
+    assert "remote-view" in read_yaml(node / "traefik/traefik.yaml")["entryPoints"]
+    assert "tailscale serve --bg --https=9443 http://127.0.0.1:9083" in (node / "tailscale/serve.sh").read_text()
+    assert read_yaml(node / "cloudflared/ingress.yml") == read_yaml(rendered / "cloudflared/ingress.yml")
+    router = read_yaml(node / "traefik/dynamic/services.yaml")["http"]["routers"]["remote-view-public"]
+    assert router["entryPoints"] == ["remote-view"]
+    assert router["rule"] == "Host(`edge.tailnet.example`)"
+
+
+def test_tailnet_host_pin_preserves_alias_origin_and_private_header_reference(tmp_path: Path, rendered: Path) -> None:
+    def configure(data: dict) -> None:
+        public = _tailnet_service(data)
+        data["nodes"]["edge"]["edge"]["authelia"]["address"] = "http://auth.example.invalid/api/authz"
+        public["auth_host_pin"] = "edge.tailnet.example:9443"
+        public["private_headers"] = {"X-View-Guard": {"secret_file": "/synthetic/private/missing"}}
+
+    inventory_path = tmp_path / "tailnet.yaml"
+    inventory_path.write_text(yaml.safe_dump(_mutated(configure)))
+    target = tmp_path / "tailnet"
+    render_inventory(load_inventory(inventory_path), target)
+    node = target / "nodes/edge"
+    http = read_yaml(node / "traefik/dynamic/services.yaml")["http"]
+    baseline = read_yaml(rendered / "traefik/dynamic/services.yaml")["http"]
+    alias = "browser-public-edge-tailnet-example"
+    assert http["routers"][alias] == baseline["routers"][alias]
+    alias_pin = http["routers"][alias]["middlewares"][2]
+    assert http["middlewares"][alias_pin] == baseline["middlewares"][alias_pin]
+    chain = http["routers"]["remote-view-public"]["middlewares"]
+    headers = http["middlewares"][chain[2]]["headers"]["customRequestHeaders"]
+    assert headers["Host"] == headers["X-Forwarded-Host"] == "edge.tailnet.example:9443"
+    for name in chain:
+        request_headers = http["middlewares"].get(name, {}).get("headers", {}).get("customRequestHeaders", {})
+        assert "origin" not in {header.lower() for header in request_headers}
+    assert chain[-1] == "private-headers-remote-view"
+    assert chain[-1] not in http["middlewares"]
+    rules_path = "authelia/access_control.yml"
+    assert read_yaml(node / rules_path) == read_yaml(rendered / rules_path)
+    assert {"domain": "edge.tailnet.example", "policy": "two_factor"} in read_yaml(node / rules_path)[
+        "access_control"
+    ]["rules"]
+    assert all(b"/synthetic/private/missing" not in path.read_bytes() for path in target.rglob("*") if path.is_file())
+
+
+def test_tailnet_route_rejects_an_entrypoint_shared_with_public_tunnel() -> None:
+    data = _mutated(_tailnet_service)
+    data["services"]["remote-view"]["public"]["entrypoint"] = "apps"
+    with pytest.raises(InventoryError, match="tailnet entrypoint must be dedicated"):
+        validate_inventory(data)
+
+
+@pytest.mark.parametrize("literal", ["fixture-value-to-redact", {"value": "fixture-value-to-redact"}])
+def test_private_header_literal_is_refused_without_echoing_value(literal) -> None:
+    data = _mutated(_tailnet_service)
+    data["services"]["remote-view"]["public"]["private_headers"] = {"X-View-Guard": literal}
+    with pytest.raises(InventoryError, match="private_headers requires") as error:
+        validate_inventory(data)
+    assert "fixture-value-to-redact" not in str(error.value)
+
+
+def test_private_header_rejects_unprotected_dashboard_router() -> None:
+    data = _mutated(_tailnet_service)
+    data["services"]["remote-view"]["public"]["private_headers"] = {
+        "X-View-Guard": {"secret_file": "/synthetic/private/missing"}
+    }
+    validate_inventory(data)
+    static = static_config(data["nodes"]["edge"])
+    dynamic = dynamic_config(data, "edge")
+    assert not edge_safety_problems(static, dynamic)
+    dashboard = dynamic["http"]["routers"]["traefik-dashboard"]
+    assert dashboard["service"] == "api@internal"
+    dashboard["middlewares"].remove("authelia-forward-auth")
+    assert edge_safety_problems(static, dynamic) == ["traefik-dashboard: private_header_api_exposed"]
+
+    data["services"]["remote-view"]["forward_auth"] = {
+        "authelia-forward-auth": {"address": "http://different.example.invalid/auth"}
+    }
+    with pytest.raises(InventoryError, match="private_header_api_exposed"):
+        validate_inventory(data)
+
+
+def test_private_header_route_requires_authelia_forward_auth() -> None:
+    data = _mutated(_tailnet_service)
+    public = data["services"]["remote-view"]["public"]
+    public["auth"]["policy"] = "bypass"
+    public["private_headers"] = {"X-View-Guard": {"secret_file": "/synthetic/private/missing"}}
+    with pytest.raises(InventoryError, match="private_headers require Authelia forward-auth"):
+        validate_inventory(data)

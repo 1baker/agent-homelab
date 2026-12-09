@@ -273,6 +273,19 @@
             "hostname": {"type": "string"},
             "edge_node": {"type": "string"},
             "entrypoint": {"type": "string", "default": "websecure"},
+            "exposure": {"enum": ["public", "tailnet"], "default": "public"},
+            "auth_host_pin": {"type": "string"},
+            "private_headers": {
+              "type": "object",
+              "minProperties": 1,
+              "propertyNames": {"type": "string", "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"},
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["secret_file"],
+                "properties": {"secret_file": {"type": "string", "pattern": "^/[^\\r\\n]+$"}}
+              }
+            },
             "auth": {
               "type": "object",
               "additionalProperties": false,
