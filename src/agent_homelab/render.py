@@ -115,6 +115,12 @@ def _render_tunnel_node(data: dict[str, Any], node_name: str, node_dir: Path) ->
     _write_yaml(node_dir / "cloudflared" / "ingress.yml", tunnel_edge.cloudflared_ingress(data, node_name))
     for unit_name, text in sorted(tunnel_edge.bridge_units(data, node_name).items()):
         _write_text(node_dir / "systemd" / unit_name, text)
+    checks = tunnel_edge.bridge_checks(data, node_name)
+    if checks:
+        firewall = node_dir / "firewall" / "bridges.sh"
+        _write_text(firewall, tunnel_edge.bridge_firewall(data, node_name))
+        firewall.chmod(0o644)
+        _write_text(node_dir / "bridge-checks.json", json.dumps(checks, indent=2) + "\n")
     _write_text(node_dir / "probes.json", json.dumps(tunnel_edge.route_probes(data, node_name), indent=2) + "\n")
     rules = tunnel_edge.authelia_access_rules(data, node_name)
     if rules:

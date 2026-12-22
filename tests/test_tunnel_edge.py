@@ -9,7 +9,7 @@ import yaml
 
 from agent_homelab.model import InventoryError, load_inventory, validate_inventory
 from agent_homelab.render import render_inventory
-from agent_homelab.tunnel_edge import dynamic_config, edge_safety_problems, static_config
+from agent_homelab.tunnel_edge import bridge_ports, dynamic_config, edge_safety_problems, static_config
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -81,6 +81,14 @@ def test_tunnel_ingress_bridges_probes_and_policy_fragment(rendered: Path) -> No
         "home-relay-bridge.service",
         "home-relay-bridge.socket",
     ]
+    socket_ports = {
+        int(line.rsplit(":", 1)[1])
+        for path in (rendered / "systemd").glob("*.socket")
+        for line in path.read_text().splitlines()
+        if line.startswith("ListenStream=")
+    }
+    inventory = load_inventory(FIXTURES / "tunnel.yaml")
+    assert socket_ports == set(bridge_ports(inventory.data, "edge"))
     socket = (rendered / "systemd/home-relay-bridge.socket").read_text()
     assert "ListenStream=198.51.100.1:19081" in socket and "FreeBind=yes" in socket
     service = (rendered / "systemd/agent-homelab-bridge-19111.service").read_text()
@@ -94,6 +102,59 @@ def test_tunnel_ingress_bridges_probes_and_policy_fragment(rendered: Path) -> No
     assert rules["default_policy"] == "deny"
     assert {"domain": "auth.example.net", "policy": "bypass"} in rules["rules"]
     assert not (rendered / "authelia/configuration.yml").exists()
+
+
+def test_bridge_checks_and_firewall_are_rendered_per_bridge_port(rendered: Path) -> None:
+    checks_file = rendered / "bridge-checks.json"
+    assert checks_file.exists()
+    checks = json.loads(checks_file.read_text())
+    assert checks == [
+        {
+            "name": f"{unit}-from-traefik",
+            "port": port,
+            "argv": [
+                "docker", "compose", "exec", "-T", "traefik", "wget", "-q", "-O", "/dev/null", "-T", "5",
+                f"http://198.51.100.1:{port}/",
+            ],
+            "fail_on_timeout": True,
+        }
+        for port, unit in [(19081, "home-relay-bridge"), (19111, "agent-homelab-bridge-19111")]
+    ]
+    assert checks_file.read_text() == json.dumps(checks, indent=2) + "\n"
+
+    firewall_file = rendered / "firewall" / "bridges.sh"
+    firewall = firewall_file.read_text()
+    assert "set -eu" in firewall.splitlines()
+    assert """[ -n "$BR_IFACE" ] || { echo "no interface holds 198.51.100.1" >&2; exit 1; }""" in firewall
+    assert [line for line in firewall.splitlines() if line.startswith("sudo ufw ")] == [
+        'sudo ufw allow in on "$BR_IFACE" to 198.51.100.1 port 19081 proto tcp'
+        " comment 'home-relay-bridge bridge'",
+        'sudo ufw allow in on "$BR_IFACE" to 198.51.100.1 port 19111 proto tcp'
+        " comment 'agent-homelab-bridge-19111 bridge'",
+    ]
+    assert all(word not in firewall for word in ("enable", "reset", "delete", "default"))
+    assert firewall_file.stat().st_mode & 0o777 == 0o644
+
+
+def test_tunnel_edge_without_bridges_omits_bridge_artifacts(tmp_path: Path) -> None:
+    inventory = load_inventory(FIXTURES / "tunnel.yaml")
+    data = inventory.data
+    browser = data["services"]["browser"]
+    notes = data["services"]["notes"]
+    for upstream in (
+        browser["upstream"],
+        browser["path_routes"][0]["upstream"],
+        notes["upstream"],
+        notes["public"]["oauth_mcp"]["upstream"],
+    ):
+        upstream.pop("bridge")
+        upstream["host"] = "198.51.100.2"
+    validate_inventory(data)
+    render_inventory(inventory, tmp_path / "out")
+    edge = tmp_path / "out" / "nodes" / "edge"
+    assert (edge / "compose.yaml").exists()
+    assert not (edge / "bridge-checks.json").exists()
+    assert not (edge / "firewall" / "bridges.sh").exists()
 
 
 def test_safety_check_flags_the_unpinned_forward_auth_shape() -> None:

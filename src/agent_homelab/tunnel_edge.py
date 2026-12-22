@@ -10,6 +10,7 @@ evaluate a bypass domain for a protected route.
 from __future__ import annotations
 
 import re
+from shlex import quote
 from typing import Any
 
 from .private_headers import private_header_middleware
@@ -290,21 +291,37 @@ def cloudflared_ingress(data: dict[str, Any], node_name: str) -> dict[str, Any]:
     return {"ingress": [*rules, {"service": "http_status:404"}]}
 
 
-def bridge_units(data: dict[str, Any], node_name: str) -> dict[str, str]:
-    """systemd user socket/service pairs exposing host-loopback services on the Docker gateway."""
-    edge = data["nodes"][node_name]["edge"]
+def _bridge_upstreams(data: dict[str, Any], node_name: str) -> dict[int, dict[str, Any]]:
     upstreams = []
     for service in data["services"].values():
         upstreams.append(service["upstream"])
         upstreams += [route["upstream"] for route in service.get("path_routes", [])]
         if service.get("public", {}).get("oauth_mcp"):
             upstreams.append(service["public"]["oauth_mcp"]["upstream"])
+    return {
+        upstream["bridge"]["port"]: upstream
+        for upstream in upstreams
+        if upstream.get("bridge") and upstream["node"] == node_name
+    }
+
+
+def bridge_ports(data: dict[str, Any], node_name: str) -> dict[int, str]:
+    """Map each distinct bridge port to its unit name, in port order."""
+    upstreams = _bridge_upstreams(data, node_name)
+    return {
+        port: upstreams[port]["bridge"].get("unit_name", f"agent-homelab-bridge-{port}")
+        for port in sorted(upstreams)
+    }
+
+
+def bridge_units(data: dict[str, Any], node_name: str) -> dict[str, str]:
+    """systemd user socket/service pairs exposing host-loopback services on the Docker gateway."""
+    edge = data["nodes"][node_name]["edge"]
+    upstreams = _bridge_upstreams(data, node_name)
     units: dict[str, str] = {}
-    for upstream in upstreams:
-        bridge = upstream.get("bridge")
-        if not bridge or upstream["node"] != node_name:
-            continue
-        name = bridge.get("unit_name", f"agent-homelab-bridge-{bridge['port']}")
+    for port, name in bridge_ports(data, node_name).items():
+        upstream = upstreams[port]
+        bridge = upstream["bridge"]
         requires = bridge.get("requires_unit")
         unit_deps = f"Requires={requires}\nAfter={requires}\n" if requires else ""
         units[f"{name}.socket"] = (
@@ -328,6 +345,44 @@ def bridge_units(data: dict[str, Any], node_name: str) -> dict[str, str]:
             "NoNewPrivileges=yes\nPrivateTmp=yes\n"
         )
     return units
+
+
+def bridge_checks(data: dict[str, Any], node_name: str) -> list[dict[str, Any]]:
+    """Describe the bridge checks to run from the rendered Compose directory."""
+    gateway = data["nodes"][node_name]["edge"]["docker_gateway"]
+    return [
+        {
+            "name": f"{unit}-from-traefik",
+            "port": port,
+            "argv": [
+                "docker", "compose", "exec", "-T", "traefik", "wget", "-q", "-O", "/dev/null", "-T", "5",
+                f"http://{gateway}:{port}/",
+            ],
+            "fail_on_timeout": True,
+        }
+        for port, unit in bridge_ports(data, node_name).items()
+    ]
+
+
+def bridge_firewall(data: dict[str, Any], node_name: str) -> str:
+    """Render a firewall script for operator review."""
+    gateway = data["nodes"][node_name]["edge"]["docker_gateway"]
+    gateway_arg = quote(gateway)
+    awk_gateway = f"'{gateway}'" if gateway_arg == gateway else gateway_arg
+    message = f"no interface holds {gateway}"
+    diagnostic = f'"{message}"' if gateway_arg == gateway else quote(message)
+    lines = [
+        "#!/bin/sh",
+        "# Review, then run by the operator; needs sudo.",
+        "# Generated: do not edit.",
+        "set -eu",
+        f"""BR_IFACE=$(ip -o -4 addr show | awk -v gw={awk_gateway} '$4 ~ "^"gw"/" {{print $2; exit}}')""",
+        f'[ -n "$BR_IFACE" ] || {{ echo {diagnostic} >&2; exit 1; }}',
+    ]
+    for port, unit in bridge_ports(data, node_name).items():
+        lines.append(f'sudo ufw allow in on "$BR_IFACE" to {gateway_arg} port {port} proto tcp comment '
+                     f'{quote(f"{unit} bridge")}')
+    return "\n".join(lines) + "\n"
 
 
 def route_probes(data: dict[str, Any], node_name: str) -> list[dict[str, Any]]:
