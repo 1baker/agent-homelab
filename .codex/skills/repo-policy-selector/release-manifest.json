@@ -11,6 +11,6 @@
   "schema_version": 1,
   "source_commit": "dfe80ca0e849527378c8b58e2a2e740923c91890",
   "source_ref": "dfe80ca0e849527378c8b58e2a2e740923c91890",
-  "source_repo_root": "/home/ecochran76/workspace.local/agent-policies",
+  "source_repo_root": "~/workspace.local/agent-policies",
   "source_tree_state": "clean-ref"
 }
