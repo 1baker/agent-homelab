@@ -23,6 +23,10 @@ Probe only paths that are safe to request: a root path or a known refusal, never
 
 ## Host firewall between the container and the bridge
 
+For a tunnel edge with bridges, review the rendered node’s firewall/bridges.sh before running it with sh.
+The node’s bridge-checks.json lists the probes to run from that rendered directory inside the Traefik
+Compose service.
+
 If the host probe succeeds but the in-container probe times out, a host firewall that allows container → host traffic
 per port is the first suspect. Confirm the rule set with the human (reading it usually needs root), then have the human
 add one narrowly scoped rule, for example with ufw:
