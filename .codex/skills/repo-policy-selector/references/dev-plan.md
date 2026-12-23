@@ -61,8 +61,8 @@ Recent commits from the original `agent-skills` repo for this family:
 
 ### Product-engineering
 
-- `/home/ecochran76/workspace.local/litscout/AGENTS.md`
-- `/home/ecochran76/workspace.local/google-messages-cli/AGENTS.md`
+- `~/workspace.local/litscout/AGENTS.md`
+- `~/workspace.local/google-messages-cli/AGENTS.md`
 
 ### Writing-project
 

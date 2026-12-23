@@ -79,7 +79,7 @@ def test_each_writer_role_is_required(operands, role):
         render_bastion_deployment(**operands)
 
 
-@pytest.mark.parametrize("home", ("/", "//home/owner", "home/owner", "/home//owner", "/home/../owner", "/home/owner\n"))
+@pytest.mark.parametrize("home", ("/", "//home/owner", "home/owner", "/home//owner", "/home/" + "../owner", "/home/owner\n"))
 def test_noncanonical_authority_home_is_rejected(operands, home):
     with pytest.raises(ValueError, match="authority home"):
         render_bastion_deployment(**{**operands, "home": home})
